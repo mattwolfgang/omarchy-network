@@ -6,6 +6,8 @@ This is a stopgap for [omacom/omarchy#15380](https://github.com/omacom/omarchy/p
 
 Forked from `shell/plugins/panels/network` in [Omarchy](https://github.com/omacom/omarchy) 4.5.0-3. MIT licensed; see `LICENSE`.
 
+![The network panel with a connected modem in the Mobile Broadband section](preview.png)
+
 ## What it adds
 
 - A **Mobile Broadband** row in the network panel, shown only when NetworkManager has a modem. It shows the profile name (or carrier), access technology, signal and state.
