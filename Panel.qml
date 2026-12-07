@@ -17,6 +17,14 @@ Panel {
   // permits — needed for the toggleNetwork method below.
   manageIpc: false
 
+  readonly property string helperScript: decodeURIComponent(String(Qt.resolvedUrl("scripts/network_helper.py")).replace(/^file:\/\//, ""))
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  function tr(key, fallback) {
+    var value = strings.t(key)
+    return value === key && fallback !== undefined ? fallback : value
+  }
+
   // Centralized close so callers can't forget to drop the passphrase prompt.
   function close() {
     root.controller.hide()
@@ -26,14 +34,13 @@ Panel {
   function cancelPasswordPrompt() {
     passwordSsid = ""
     passwordText = ""
-    identityText = ""
   }
 
   // Live connection details from `ip` / /sys / iw.
   property var info: ({})  // { iface, type, ip, prefix, gateway, speed, duplex, ssid, signal, freq, bitrate, rx_bytes, tx_bytes, router_ping_ms, internet_ping_ms }
 
   // Throughput tracking. Rates are computed as deltas between successive
-  // `omarchy-network-status --verbose` samples (~1.5s apart via detailsPoll).
+  // `scripts/network_helper.py status-verbose` samples (~1.5s apart via detailsPoll).
   // We hold "prev" alongside a timestamp so the first sample after open or
   // after an interface switch doesn't manufacture a spike.
   property real prevRxBytes: 0
@@ -57,25 +64,36 @@ Panel {
   readonly property bool hasTransferStats: info.rx_bytes !== undefined
   property int connectionPhraseIndex: 0
   readonly property var connectionPhrases: [
-    Commons.I18n.t("network.phrase1"),
-    Commons.I18n.t("network.phrase2"),
-    Commons.I18n.t("network.phrase3"),
-    Commons.I18n.t("network.phrase4"),
-    Commons.I18n.t("network.phrase5"),
-    Commons.I18n.t("network.phrase6"),
-    Commons.I18n.t("network.phrase7")
+    strings.t("network.phrase1"),
+    strings.t("network.phrase2"),
+    strings.t("network.phrase3"),
+    strings.t("network.phrase4"),
+    strings.t("network.phrase5"),
+    strings.t("network.phrase6"),
+    strings.t("network.phrase7")
   ]
   readonly property string connectionPhrase: connectionPhrases[connectionPhraseIndex % connectionPhrases.length]
   readonly property bool networkManagerAvailable: Networking.backend === NetworkBackendType.NetworkManager
   readonly property var networkDevices: Networking.devices ? Networking.devices.values : []
   readonly property var wifiDevice: findDevice(DeviceType.Wifi)
   readonly property var wifiNetworkObjects: wifiDevice && wifiDevice.networks ? wifiDevice.networks.values : []
+  // Bound here only while the panel is open or an action/prompt is active, so
+  // background AP churn while closed costs zero work on the shell UI thread.
+  readonly property string wifiStateKey: (opened || actionKind !== "" || passwordSsid !== "")
+    ? Model.wifiStateKey(wifiNetworkObjects)
+    : ""
   readonly property var connectedWifiNetwork: findConnectedWifiNetwork()
   property var wifiNetworks: []
   property bool scanning: false
   property bool wifiStationAvailable: false
+  property bool wifiCliAvailable: false
+  property bool wifiCliProbed: false
+  readonly property bool pingProbesEnabled: !!setting("enablePingProbes", false)
   property string dnsProvider: ""
   property string pendingDnsProvider: ""
+  property int dnsGeneration: 0
+  property bool dnsReconcileFailed: false
+  property int dnsReconcileBackoffMs: 5000
   // Wi-Fi band state from `omarchy-network-band`. `bandCurrent` is the band
   // the radio is actually on; `bandSelected` is the pinned choice ("auto" when
   // nothing is pinned), and the two differ whenever Auto is in effect.
@@ -84,12 +102,18 @@ Panel {
   property var bandAvailable: []
   property string pendingBand: ""
 
-  // Mobile broadband modem, from Model.mobileStatusScript (nmcli + mmcli).
-  // Quickshell.Networking has no modem device type, so this is polled.
+  // Mobile broadband modem, from `scripts/network_helper.py mobile-probe` (nmcli + mmcli).
+  // Quickshell.Networking has no modem device type, so this is event-driven via ModemManager D-Bus.
   property var mobile: ({ available: false })
+  readonly property bool mobileAvailable: !!mobile.available
+  property bool mobileStale: false
+  property real mobileUpdatedAt: 0
+  property real mobileEventPendingSince: 0
+  property int mobileReconcileBackoffMs: 10000
   property string mobileActionKind: ""  // "connect" | "disconnect"
   property string mobileFailure: ""
   readonly property bool mobileConnected: mobile.available && mobile.state === "connected"
+  readonly property bool mobileMatchesActive: Model.mobileMatchesInterface(mobile, info.iface)
   readonly property bool mobileHasCursor: cursorActive && focusSection === "mobile"
 
   // Per-row in-flight state. `actionSsid` flips on for the row whose action
@@ -103,9 +127,9 @@ Panel {
   property string actionKind: ""  // "connect" | "disconnect" | "forget"
   property string failureSsid: ""
   property string failureReason: ""
+  property string failureKind: ""  // the actionKind that failed
   property string passwordSsid: ""
   property string passwordText: ""
-  property string identityText: ""
 
   // ConnectionFailReason values as a plain object, so Model.js helpers stay
   // pure JS and Node-testable.
@@ -120,10 +144,30 @@ Panel {
   // True while any wifi action is mid-flight. Rows
   // disable themselves on this so clicks on the other rows don't silently
   // no-op against runNetworkAction's serialized guard.
-  readonly property bool busy: actionKind !== ""
+  // Serialize all Wi-Fi/band/DNS/radio mutations so conflicting operations
+  // (e.g. a band reassociation and a disconnect or radio toggle) cannot overlap.
+  readonly property bool busy: actionKind !== "" || wifiAction.running
+    || pendingBand !== "" || pendingDnsProvider !== ""
+    || actionProc.running || wifiToggleProc.running
+  // Connecting to one network while another is up drops the first before the
+  // second comes in, and in between the panel would fall back to its
+  // disconnected layout: stats, band row and header gone, then back. Through
+  // the switch the hero names where it is going and the sections hold their
+  // place, reading "--" until the new link reports. A failed connect ends
+  // the action, so the panel still settles on the truth.
+  property bool switchingNetwork: false
+  // The hero buttons that were showing when the switch began keep their
+  // place, disabled, so the name beside them doesn't reflow twice.
+  property bool switchHeldQr: false
+  property bool switchHeldSpeed: false
+  onActionKindChanged: if (actionKind !== "connect") switchingNetwork = false
 
   // Index into `wifiNetworks` for keyboard navigation. -1 = no selection.
   property int selectedIndex: -1
+  // The network under the cursor when the rows were last rebuilt, so the
+  // cursor follows it when a state change re-sorts the list.
+  // null rather than "", which is a hidden network's SSID.
+  property var cursorSsid: null
   property bool wifiActionFocused: false
   property bool cursorActive: false
 
@@ -146,8 +190,11 @@ Panel {
   readonly property bool qrHeaderHasCursor: cursorActive && focusSection === "header" && headerIndex === qrHeaderIndex
   readonly property bool speedHeaderHasCursor: cursorActive && focusSection === "header" && headerIndex === speedHeaderIndex
   readonly property bool toggleHeaderHasCursor: cursorActive && focusSection === "header" && headerIndex === toggleHeaderIndex
-  readonly property string toggleHint: Networking.wifiEnabled ? Commons.I18n.t("network.turnWifiOff") : Commons.I18n.t("network.turnWifiOn")
-  readonly property var dnsProviders: ["DHCP", "Cloudflare", "Google", "Custom"]
+  readonly property string toggleHint: Networking.wifiEnabled ? strings.t("network.turnWifiOff") : strings.t("network.turnWifiOn")
+  // China offers Alibaba's resolver in place of Cloudflare's and Google's
+  // (docs/regions.md); the region comes with the DNS reading.
+  property string region: "global"
+  readonly property var dnsProviders: region === "cn" ? ["DHCP", "AliDNS", "Custom"] : ["DHCP", "Cloudflare", "Google", "Custom"]
   property int dnsIndex: 0
   // ["2.4", "5", ...], or empty when there is nothing to choose between.
   // Wi-Fi only: on Ethernet the band of a secondary radio is not what the
@@ -158,7 +205,7 @@ Panel {
   // Worth showing when there is a real choice, or when a pin is in force even
   // though only one band answers right now -- otherwise the Automatic switch
   // vanishes and the pin becomes unclearable from the panel.
-  readonly property bool canSelectBand: (kind === "wifi" || bandBusy)
+  readonly property bool canSelectBand: (kind === "wifi" || bandBusy || switchingNetwork)
     && (bandAvailable.length > 1 || bandPinned)
   // While a change is in flight, show the state that was asked for rather than
   // the one still in force, so the row answers the click immediately instead of
@@ -168,7 +215,7 @@ Panel {
   // Under Automatic there is nothing to pick, so the pills collapse away and
   // the header states the live band instead.
   readonly property bool bandPillsVisible: canSelectBand && bandPinned
-  readonly property string bandSectionTitle: Model.bandSectionTitle(bandEffective, bandCurrent, Commons.I18n.t, Commons.I18n.formatNumber)
+  readonly property string bandSectionTitle: Model.bandSectionTitle(bandEffective, bandCurrent, root.tr, Commons.I18n.formatNumber)
   readonly property bool bandBusy: pendingBand !== ""
   // The DNS pills show a choice the moment it's made, and fall back if it fails.
   readonly property string dnsEffective: pendingDnsProvider !== "" ? pendingDnsProvider : dnsProvider
@@ -217,9 +264,38 @@ Panel {
   }
 
   function toggleNetwork() {
-    if (!networkManagerAvailable) return
-    Networking.wifiEnabled = !Networking.wifiEnabled
-    Qt.callLater(function() { root.refresh(true) })
+    if (!networkManagerAvailable || busy) return
+    if (!wifiCliAvailable) {
+      Networking.wifiEnabled = !Networking.wifiEnabled
+      return
+    }
+    wifiToggleProc.payload = JSON.stringify({ state: Networking.wifiEnabled ? "off" : "on" })
+    wifiToggleProc.command = ["python3", "-I", root.helperScript, "wifi-toggle"]
+    wifiToggleProc.running = true
+    wifiToggleWatchdog.restart()
+  }
+
+  Process {
+    id: wifiToggleProc
+    property string payload: ""
+    stdinEnabled: true
+    onStarted: {
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
+    onExited: {
+      payload = ""
+      wifiToggleWatchdog.stop()
+    }
+  }
+
+  Timer {
+    id: wifiToggleWatchdog
+    interval: 12000
+    onTriggered: {
+      wifiToggleProc.payload = ""
+      wifiToggleProc.running = false
+    }
   }
 
   ShellIpc {
@@ -294,11 +370,11 @@ Panel {
   }
 
   function bandLabel(band) {
-    return Model.bandLabel(band, Commons.I18n.t, Commons.I18n.formatNumber)
+    return Model.bandLabel(band, root.tr, Commons.I18n.formatNumber)
   }
 
   function bandTooltip(band) {
-    return Model.bandTooltip(band, Commons.I18n.t, Commons.I18n.formatNumber)
+    return Model.bandTooltip(band, root.tr, Commons.I18n.formatNumber)
   }
 
   // Single cursor model: exactly one highlighted spot across the whole
@@ -324,19 +400,44 @@ Panel {
 
     scannerDevice = nextDevice
 
-    if (scannerDevice)
+    if (scannerDevice && scannerDevice.scannerEnabled !== enabled)
       scannerDevice.scannerEnabled = enabled
   }
 
+  function otherPanelOpen() {
+    if (!bar || typeof bar.moduleWidgets !== "function") return false
+    var peers = bar.moduleWidgets(moduleName)
+    for (var i = 0; i < peers.length; i++)
+      if (peers[i] && peers[i] !== root && peers[i].opened === true) return true
+    return false
+  }
+
+  function releaseScanner() {
+    if (!scannerDevice) return
+    if (otherPanelOpen()) scannerDevice = null
+    else setScannerEnabled(false)
+  }
+
   Component.onDestruction: {
-    if (scannerDevice) scannerDevice.scannerEnabled = false
+    if (scannerDevice && !otherPanelOpen()) scannerDevice.scannerEnabled = false
+    cancelPasswordPrompt()
+    wifiAction.payload = ""
+    wifiToggleProc.payload = ""
+    copyProc.payload = ""
+    mobileActionProc.payload = ""
+    activeApSignalProc.payload = ""
+    actionProc.payload = ""
+    var procs = [capabilitiesProc, wifiAction, wifiToggleProc, copyProc, mobileProc, mobileActionProc, mobileEvents, detailsProc, activeApSignalProc, dnsProc, bandProc, actionProc]
+    for (var i = 0; i < procs.length; i++) {
+      if (procs[i].running) procs[i].running = false
+    }
   }
 
   // KeyboardPanel primes layer-shell focus whenever the panel opens. That's
   // what makes the SUPER+CTRL+W keybind land here with navigation ready.
   onOpenedChanged: {
     if (opened) {
-      refresh(true)
+      refresh(!(wifiDevice && wifiDevice.scannerEnabled))
       selectedIndex = wifiNetworks.length > 0 ? 0 : -1
       wifiActionFocused = false
       focusSection = hasCaptivePortal ? "portal" : (wifiNetworks.length > 0 ? "wifi" : "dns")
@@ -360,7 +461,11 @@ Panel {
       routerPingLatency = -1
       internetPingLatency = -1
       internetPingPacketLoss = 0
-      setScannerEnabled(false)
+      // Quickshell's WifiDevice.scannerEnabled write is synchronous on D-Bus
+      // (~80-100ms), so wait for KeyboardPanel's close fade to finish
+      // (panel.onVisibleChanged) before releasing it; release now only if the
+      // panel is already hidden.
+      if (!panel.visible) releaseScanner()
     }
   }
 
@@ -389,6 +494,8 @@ Panel {
         selectedIndex = passwordIndex
         focusSection = "wifi"
       }
+    } else if (cursorSsid !== null && wifiIndexForSsid(cursorSsid) >= 0) {
+      selectedIndex = wifiIndexForSsid(cursorSsid)
     } else if (selectedIndex >= wifiNetworks.length) {
       selectedIndex = wifiNetworks.length - 1
     } else if (selectedIndex < 0 && opened) {
@@ -406,7 +513,20 @@ Panel {
     resetActiveApSignal()
   }
 
-  onWifiNetworkObjectsChanged: syncWifiNetworks()
+  Timer {
+    id: wifiSyncThrottle
+    interval: 250
+    repeat: false
+    onTriggered: root.syncWifiNetworks()
+  }
+
+  function scheduleWifiSync() {
+    if (!opened && actionKind === "" && passwordSsid === "") return
+    if (!wifiSyncThrottle.running) wifiSyncThrottle.start()
+  }
+
+  onWifiNetworkObjectsChanged: scheduleWifiSync()
+  onWifiStateKeyChanged: scheduleWifiSync()
 
   function selectByDelta(delta) {
     if (wifiNetworks.length === 0) { selectedIndex = -1; return }
@@ -435,6 +555,17 @@ Panel {
   }
 
   // Enter/Space on the highlighted row. Mirrors row-click semantics:
+  function isEnterpriseSecurity(security) {
+    return security === WifiSecurityType.Wpa2Eap || security === WifiSecurityType.WpaEap
+  }
+
+  function rejectUnconfiguredEnterprise(ssid) {
+    cancelPasswordPrompt()
+    failureSsid = ssid
+    failureKind = "connect"
+    failureReason = strings.t("network.enterpriseSetupRequired")
+  }
+
   // connected → disconnect, credentials-required/unknown → prompt,
   // passwordless/known → connect.
   function activateSelected() {
@@ -446,6 +577,7 @@ Panel {
     // connectedWifiNetwork when handed null, so a row left stale by scan churn
     // would otherwise tear down whatever is connected now instead.
     if (net.connected) { disconnectRow(net.ssid); return }
+    if (isEnterpriseSecurity(net.security) && !net.known) { rejectUnconfiguredEnterprise(net.ssid); return }
     if (requiresCredentials(net.security) && !net.known) { openPasswordPrompt(net.ssid); return }
     connectDirectly(net.ssid)
   }
@@ -493,8 +625,16 @@ Panel {
 
   function pollActiveApSignal() {
     if (activeApSignalProc.running) return
+    var dev = wifiDevice ? String(wifiDevice.name || "") : ""
+    if (!dev) return
     activeApSignalRequest = activeApSignalGeneration
+    activeApSignalProc.payload = JSON.stringify({ iface: dev })
+    activeApSignalProc.output = ""
+    activeApSignalProc.streamDone = false
+    activeApSignalProc.exitCodeValue = -1
+    activeApSignalProc.command = ["python3", "-I", root.helperScript, "ap-signal"]
     activeApSignalProc.running = true
+    activeApSignalWatchdog.restart()
   }
 
   function finishActiveApSignal(raw) {
@@ -508,8 +648,36 @@ Panel {
   }
 
   function copyToClipboard(value) {
-    if (!value || !root.bar) return
-    Quickshell.execDetached(["bash", "-c", "printf %s " + Util.shellQuote(value) + " | wl-copy"])
+    if (!value || !root.bar || copyProc.running) return
+    var text = String(value).slice(0, 1024)
+    if (!text) return
+    copyProc.payload = JSON.stringify({ text: text })
+    copyProc.command = ["python3", "-I", root.helperScript, "copy"]
+    copyProc.running = true
+    copyWatchdog.restart()
+  }
+
+  Process {
+    id: copyProc
+    property string payload: ""
+    stdinEnabled: true
+    onStarted: {
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
+    onExited: {
+      payload = ""
+      copyWatchdog.stop()
+    }
+  }
+
+  Timer {
+    id: copyWatchdog
+    interval: 4000
+    onTriggered: {
+      copyProc.payload = ""
+      copyProc.running = false
+    }
   }
 
   // NetworkManager performs the HTTP probe (including unexpected page bodies,
@@ -520,7 +688,19 @@ Panel {
   readonly property string connectivity: Model.connectivityState(kind, Networking.connectivity, {
     Portal: NetworkConnectivity.Portal, Limited: NetworkConnectivity.Limited,
     Full: NetworkConnectivity.Full, None: NetworkConnectivity.None
-  }, connectivityChecksEnabled)
+  }, connectivityChecksEnabled, limitedSettled)
+  // A network switch passes through Limited for a fraction of a second while
+  // NetworkManager's first probe is in flight. Wait that out rather than flash
+  // the outage warning on every connect.
+  readonly property bool nativeLimited: Networking.connectivity === NetworkConnectivity.Limited
+  property bool limitedSettled: false
+  onNativeLimitedChanged: if (!nativeLimited) limitedSettled = false
+  Timer {
+    id: limitedSettle
+    interval: 3000
+    running: root.nativeLimited
+    onTriggered: root.limitedSettled = true
+  }
   readonly property bool hasCaptivePortal: connectivity === "portal"
   readonly property bool restricted: hasCaptivePortal || connectivity === "limited"
   readonly property string icon: Model.connectionIcon(kind, signalStrength, connectivity)
@@ -531,8 +711,10 @@ Panel {
     ? kind + ":" + wifiDevice.name
     : (kind === "ethernet" && wiredDevice ? kind + ":" + wiredDevice.name : "")
 
-  onConnectionKeyChanged: Qt.callLater(checkConnectivity)
-  onConnectivityChecksEnabledChanged: Qt.callLater(checkConnectivity)
+  // Consume NetworkManager's cached connectivity notifications passively by
+  // default so loading or using the panel sends zero plugin-initiated external
+  // HTTP probes. Only explicit IPC calls (ShellIpc.checkConnectivity) invoke
+  // Networking.checkConnectivity().
   onHasCaptivePortalChanged: {
     if (hasCaptivePortal && opened && passwordSsid === "") {
       focusSection = "portal"
@@ -553,22 +735,10 @@ Panel {
 
   function openCaptivePortal() {
     if (!hasCaptivePortal) return
-    // Explicit user action only. argv (not a shell string), and a fixed HTTP
-    // URL: let the browser handle the redirect without trusting portal input.
-    // The command pauses a Tailscale exit node and re-checks quickly until the
-    // sign-in completes.
-    Quickshell.execDetached(["omarchy-network-captive-portal", Model.captivePortalUrl])
+    // Explicit user action only. Fixed HTTP probe URL opened in the default
+    // browser via xdg-open without modifying VPN or Tailscale exit-node state.
+    Quickshell.execDetached(["xdg-open", Model.captivePortalUrl])
     close()
-  }
-
-  // Keep checking while login is needed, even with the panel closed in favour
-  // of the browser. Normal connected operation relies on NM's own schedule.
-  Timer {
-    id: connectivityPoll
-    interval: 10000
-    repeat: true
-    running: root.restricted && root.connectivityChecksEnabled
-    onTriggered: root.checkConnectivity()
   }
 
   // The share card is its own panel plugin (omarchy.wifiqr) so a replacement
@@ -587,18 +757,47 @@ Panel {
     bar.shell.summon("omarchy.wifiqr", JSON.stringify(payload))
   }
 
+  function refreshDetails() {
+    if (!opened || detailsProc.running) return
+    detailsProc.output = ""
+    detailsProc.streamDone = false
+    detailsProc.exitCodeValue = -1
+    detailsProc.command = pingProbesEnabled
+      ? ["python3", "-I", root.helperScript, "status-verbose", "--ping"]
+      : ["python3", "-I", root.helperScript, "status-verbose"]
+    detailsProc.running = true
+    detailsWatchdog.restart()
+  }
+
+  function refreshDns() {
+    if (dnsProc.running) return
+    dnsProc.requestGen = dnsGeneration
+    dnsProc.output = ""
+    dnsProc.streamDone = false
+    dnsProc.exitCodeValue = -1
+    dnsProc.command = ["python3", "-I", root.helperScript, "dns-read"]
+    dnsProc.running = true
+    dnsWatchdog.restart()
+  }
+
+  function refreshBand() {
+    if (bandProc.running) return
+    bandProc.output = ""
+    bandProc.streamDone = false
+    bandProc.exitCodeValue = -1
+    bandProc.command = ["python3", "-I", root.helperScript, "band-read"]
+    bandProc.running = true
+    bandWatchdog.restart()
+  }
+
   function refresh(scanWifi) {
-    checkConnectivity()
+    if (opened && mobileEventsQuickExits >= 5) mobileEventsQuickExits = 0
     refreshMobile()
     if (scanWifi === undefined) scanWifi = false
-    if (!detailsProc.running) detailsProc.running = true
-    if (!dnsProc.running) {
-      dnsProc.command = ["bash", "-c", root.dnsCommand("")]
-      dnsProc.running = true
-    }
-    if (!bandProc.running) {
-      bandProc.command = ["omarchy-network-band"]
-      bandProc.running = true
+    if (opened) {
+      refreshDetails()
+      refreshDns()
+      refreshBand()
     }
     // A closed panel has no nearby-network list to fill, and bare refresh()
     // reaches here from action completion, timeouts and construction.
@@ -683,7 +882,7 @@ Panel {
   }
 
   function formatPingLatency(ms) {
-    return Model.formatPingLatency(ms, hasInternetPing, Commons.I18n.t, Commons.I18n.formatNumber)
+    return Model.formatPingLatency(ms, hasInternetPing, root.tr, Commons.I18n.formatNumber)
   }
 
   function formatPacketLoss(percent) {
@@ -707,39 +906,54 @@ Panel {
 
   function findConnectedWifiNetwork() {
     var networks = wifiNetworkObjects || []
-    for (var i = 0; i < networks.length; i++) {
+    var limit = Math.min(networks.length, Model.MAX_PRIORITY_SCAN)
+    for (var i = 0; i < limit; i++) {
       if (networks[i] && networks[i].connected) return networks[i]
     }
     return null
   }
 
   function syncWifiNetworks() {
-    var nets = []
-    var networks = wifiNetworkObjects || []
-
-    for (var i = 0; i < networks.length; i++) {
-      var network = networks[i]
-      if (!network) continue
-      checkActionCompletion(network)
-      var row = Model.wifiRow(network)
-      if (row) nets.push(row)
-    }
-    wifiNetworks = Model.sortWifiRows(nets)
+    rebuildWifiRows()
     wifiStationAvailable = !!wifiDevice
     scanning = false
   }
 
+  function rebuildWifiRows() {
+    var networks = wifiNetworkObjects || []
+    var scanCap = Math.min(networks.length, Model.MAX_PRIORITY_SCAN)
+    if (actionKind !== "" || passwordSsid !== "" || failureSsid !== "") {
+      for (var i = 0; i < scanCap; i++) {
+        var candidate = networks[i]
+        if (candidate && (candidate.connected || candidate.known
+            || candidate.name === actionSsid || candidate.name === passwordSsid || candidate.name === failureSsid)) {
+          checkActionCompletion(candidate)
+        }
+      }
+    }
+    if (!opened && actionKind === "" && passwordSsid === "") return
+    var nets = Model.selectBoundedWifiRows(networks, passwordSsid !== "" ? wifiNetworks : null)
+    // A new model rebuilds every delegate, which takes focus from a passphrase
+    // being typed, so identical rows are left in place.
+    if (Model.wifiRowsEqual(nets, wifiNetworks)) return
+    var selected = wifiNetworks[selectedIndex]
+    cursorSsid = selected ? selected.ssid : null
+    wifiNetworks = nets
+  }
+
   function wifiSectionTitle(index) {
-    return Model.wifiSectionTitle(wifiNetworks, index, Commons.I18n.t)
+    return Model.wifiSectionTitle(wifiNetworks, index, root.tr)
   }
 
   function wifiIconFor(strength) {
     return Model.wifiIconFor(strength)
   }
 
+  // The provider on the first line, the region on the second.
   function updateDns(raw) {
-    var value = String(raw || "").trim()
-    dnsProvider = value || "DHCP"
+    var lines = String(raw || "").trim().split("\n")
+    dnsProvider = lines[0].trim() || "DHCP"
+    region = (lines[1] || "").trim() || "global"
   }
 
   function updateBand(raw) {
@@ -748,7 +962,7 @@ Panel {
     // Mid-reconnect there is no connected station, so the command reports
     // nothing. Publishing that would empty the option list and unmount the
     // section on every toggle -- same guard as updateDetails.
-    if (bandBusy && status.available.length === 0) return
+    if ((bandBusy || switchingNetwork) && status.available.length === 0) return
 
     bandCurrent = status.band
     bandSelected = status.selected
@@ -759,11 +973,13 @@ Panel {
   // reconnect is the thing you want to watch, and the details rows above
   // report it as it happens.
   function setBand(band) {
-    if (!band || actionProc.running) return
+    if (!band || busy) return
 
     root.pendingBand = band
-    actionProc.command = ["omarchy-network-band", band]
+    actionProc.payload = JSON.stringify({ band: String(band) })
+    actionProc.command = ["python3", "-I", root.helperScript, "band-set"]
     actionProc.running = true
+    actionProcWatchdog.restart()
   }
 
   // The speed test is its own panel plugin (omarchy.speedtest) so a
@@ -775,32 +991,32 @@ Panel {
     cancelPasswordPrompt()
     var connection = ""
     if (info.type === "wifi") connection = info.ssid || "Wi-Fi"
-    else if (info.type === "ethernet") connection = Commons.I18n.t("network.ethernet")
-    else if (info.type === "mobile") connection = Model.mobileTitle(mobile, Commons.I18n.t)
+    else if (info.type === "ethernet") connection = strings.t("network.ethernet")
+    else if (info.type === "mobile") connection = mobileMatchesActive
+      ? Model.mobileTitle(mobile, root.tr)
+      : strings.t("network.mobile")
     bar.shell.summon("omarchy.speedtest", connection ? JSON.stringify({ connection: connection }) : "{}")
   }
 
-  function dnsCommand(provider) {
-    var command = "omarchy-dns"
-    if (provider) command += " " + Util.shellQuote(provider)
-    return command
-  }
-
   function setDns(provider) {
-    if (!root.bar || !provider || actionProc.running) return
+    if (!root.bar || !provider || busy) return
 
     if (provider === "Custom") {
-      var launcher = "omarchy-launch-floating-terminal-with-presentation"
-      root.bar.run(launcher + " " + Util.shellQuote(root.dnsCommand(provider)))
+      root.bar.run("omarchy-launch-floating-terminal-with-presentation 'omarchy-dns Custom'")
       root.close()
       return
     }
 
     // The panel stays open, so the choice can be seen taking hold and another
-    // tried without reopening it.
+    // tried without reopening it. Bump dnsGeneration so any pre-mutation read
+    // in flight cannot overwrite the reconciled post-mutation state.
+    root.dnsGeneration++
+    root.dnsReconcileFailed = false
     root.pendingDnsProvider = provider
-    actionProc.command = ["bash", "-c", root.dnsCommand(provider)]
+    actionProc.payload = JSON.stringify({ provider: String(provider) })
+    actionProc.command = ["python3", "-I", root.helperScript, "dns-set"]
     actionProc.running = true
+    actionProcWatchdog.restart()
   }
 
   function requiresCredentials(security) {
@@ -810,15 +1026,16 @@ Panel {
   function openPasswordPrompt(ssid) {
     if (passwordSsid !== ssid) {
       passwordText = ""
-      identityText = ""
     }
     passwordSsid = ssid
   }
 
   function networkForSsid(ssid) {
     var networks = wifiNetworkObjects || []
-    for (var i = 0; i < networks.length; i++) {
-      if (networks[i] && networks[i].name === ssid) return networks[i]
+    var limit = Math.min(networks.length, Model.MAX_PRIORITY_SCAN)
+    for (var i = 0; i < limit; i++) {
+      var n = networks[i]
+      if (n && n.name === ssid) return n
     }
     return null
   }
@@ -831,22 +1048,30 @@ Panel {
   }
 
   function runNetworkAction(kind, network, callback) {
-    if (actionKind !== "" || !network) return
+    if (actionKind !== "" || wifiAction.running || !network) return
     var ssid = network.name || ""
     actionSsid = ssid
+    switchingNetwork = kind === "connect" && root.kind !== "disconnected"
+    switchHeldQr = switchingNetwork && canShareWifi
+    switchHeldSpeed = switchingNetwork && canRunSpeedTest
     actionKind = kind
     failureSsid = ""
     failureReason = ""
+    // Already in the asked-for state: no-op without spawning the CLI.
+    checkActionCompletion(network)
+    if (actionKind === "") return
     callback(network)
-    // Safety net: if onExited never fires (process death, signal handler
-    // throws, etc.), clear the busy state so the row doesn't get stuck on
-    // "Connecting…" / "Disconnecting…" forever.
+    // Safety net: if neither NM nor the CLI settles the action, clear the busy
+    // state so the row doesn't get stuck on "Connecting…" / "Disconnecting…" forever.
     actionTimeout.restart()
   }
 
   function clearNetworkAction() {
     actionTimeout.stop()
-    if (actionKind === "connect") passwordSsid = ""
+    actionCancelFallback.stop()
+    wifiActionFailDelay.stop()
+    wifiAction.timedOut = false
+    if (actionKind === "connect" && passwordSsid === actionSsid) passwordSsid = ""
     failureSsid = ""
     failureReason = ""
     actionSsid = ""
@@ -857,7 +1082,11 @@ Panel {
   function failNetworkAction(network, reason) {
     if (!network || actionKind === "" || actionSsid !== (network.name || "")) return
     actionTimeout.stop()
+    actionCancelFallback.stop()
+    wifiActionFailDelay.stop()
+    wifiAction.timedOut = false
     failureSsid = actionSsid
+    failureKind = actionKind
     failureReason = networkFailureReason(reason, requiresCredentials(network.security))
     actionSsid = ""
     actionKind = ""
@@ -865,7 +1094,7 @@ Panel {
   }
 
   function networkFailureReason(reason, needsCredentials) {
-    return Model.networkFailureReason(reason, needsCredentials, connectionFailReasons, Commons.I18n.t)
+    return Model.networkFailureReason(reason, needsCredentials, connectionFailReasons, root.tr)
   }
 
   function shouldRepromptPassphrase(reason, needsCredentials) {
@@ -873,42 +1102,151 @@ Panel {
   }
 
   function checkActionCompletion(network) {
-    if (!network || actionKind === "" || actionSsid !== (network.name || "")) return
+    if (!network) return
+    var settled = network.connected && !network.stateChanging
+    // A prompt only opens for a network that is not connected, so once it is
+    // there is nothing left to ask, whether or not its error is still showing.
+    if (settled && passwordSsid !== "" && passwordSsid === (network.name || "")) passwordSsid = ""
+    // NetworkManager can connect a network on its own after a panel connect to
+    // it failed; only a failed connect, since a timed-out disconnect stays connected.
+    if (settled && failureKind === "connect" && failureReason !== "" && failureSsid === (network.name || "")) {
+      failureSsid = ""
+      failureReason = ""
+    }
+    if (actionKind === "" || actionSsid !== (network.name || "")) return
     if (actionKind === "connect" && network.connected) clearNetworkAction()
     else if (actionKind === "disconnect" && !network.connected && !network.stateChanging) clearNetworkAction()
     else if (actionKind === "forget" && !network.known && !network.stateChanging) clearNetworkAction()
   }
 
+  function runWifiHelper(ssid, payload) {
+    wifiAction.targetSsid = ssid
+    wifiAction.payload = JSON.stringify(payload)
+    wifiAction.timedOut = false
+    wifiAction.command = ["python3", "-I", root.helperScript, "wifi-action"]
+    wifiAction.running = true
+  }
+
   function connectDirectly(ssid) {
-    runNetworkAction("connect", networkForSsid(ssid), function(network) { network.connect() })
-  }
-
-  function connectWithPassphrase(ssid, passphrase) {
-    runNetworkAction("connect", networkForSsid(ssid), function(network) { network.connectWithPsk(passphrase) })
-  }
-
-  function connectEnterprise(ssid, identity, passphrase) {
-    runNetworkAction("connect", networkForSsid(ssid), function(network) {
-      enterpriseConnect.secret = passphrase
-      enterpriseConnect.command = ["bash", "-c", Model.enterpriseConnectScript, "nmcli-eap", ssid, identity]
-      enterpriseConnect.running = true
+    var resolved = networkForSsid(ssid)
+    if (!resolved) return
+    if (isEnterpriseSecurity(resolved.security) && !resolved.known) {
+      rejectUnconfiguredEnterprise(resolved.name)
+      return
+    }
+    runNetworkAction("connect", resolved, function(network) {
+      if (!wifiCliAvailable) {
+        network.connect()
+        return
+      }
+      var target = network.name
+      runWifiHelper(target, {
+        action: "connect",
+        ssid: target,
+        iface: wifiDevice && wifiDevice.name ? String(wifiDevice.name) : "",
+        hasPassphrase: false
+      })
     })
   }
 
-  // Creates and activates the 802.1X profile (see Model.enterpriseConnectScript).
-  // The password goes over stdin, never argv.
+  function connectWithPassphrase(ssid, passphrase) {
+    var resolved = networkForSsid(ssid)
+    if (!resolved) return
+    if (isEnterpriseSecurity(resolved.security)) {
+      rejectUnconfiguredEnterprise(resolved.name)
+      return
+    }
+    runNetworkAction("connect", resolved, function(network) {
+      if (!wifiCliAvailable) {
+        network.connectWithPsk(passphrase)
+        return
+      }
+      var target = network.name
+      runWifiHelper(target, {
+        action: "connect",
+        ssid: target,
+        iface: wifiDevice && wifiDevice.name ? String(wifiDevice.name) : "",
+        passphrase: passphrase,
+        hasPassphrase: true
+      })
+    })
+  }
+
+  // Runs Wi-Fi connect/disconnect/forget actions through scripts/network_helper.py.
+  // Payloads (including passphrases) travel over stdin, never argv.
   Process {
-    id: enterpriseConnect
-    property string secret: ""
+    id: wifiAction
+    property string targetSsid: ""
+    property string payload: ""
+    property bool timedOut: false
     stdinEnabled: true
+    stderr: StdioCollector { id: wifiActionStderr; waitForEnd: true }
     onStarted: {
-      write(secret + "\n")
-      secret = ""
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
+    onExited: function(exitCode) {
+      var ssid = targetSsid
+      var wasTimedOut = timedOut
+      var errText = String(wifiActionStderr.text || "").trim()
+      targetSsid = ""
+      payload = ""
+      timedOut = false
+      if (wasTimedOut) {
+        actionCancelFallback.stop()
+        root.finishActionTimeout()
+        return
+      }
+      if (exitCode !== 0 && root.actionKind !== "" && root.actionSsid === ssid) {
+        // Give NetworkManager's own connectionFailed signal a short head start
+        // so specific reasons (Wrong password, reprompt) win over a generic fallback.
+        wifiActionFailDelay.failedSsid = ssid
+        wifiActionFailDelay.failedReason = errText.indexOf("Secrets were required") >= 0
+          ? root.connectionFailReasons.NoSecrets
+          : -1
+        wifiActionFailDelay.restart()
+      }
+    }
+  }
+
+  Timer {
+    id: wifiActionFailDelay
+    property string failedSsid: ""
+    property int failedReason: -1
+    interval: 750
+    repeat: false
+    onTriggered: {
+      if (root.actionKind === "" || root.actionSsid !== failedSsid) return
+      var net = root.networkForSsid(failedSsid)
+      var reason = failedReason
+      if (net) {
+        var ours = root.actionKind === "connect"
+        root.failNetworkAction(net, reason)
+        if (ours && !root.isEnterpriseSecurity(net.security) && root.shouldRepromptPassphrase(reason, root.requiresCredentials(net.security)))
+          root.openPasswordPrompt(failedSsid)
+      } else {
+        actionTimeout.stop()
+        root.failureSsid = failedSsid
+        root.failureKind = root.actionKind
+        root.failureReason = root.networkFailureReason(reason, false)
+        root.actionSsid = ""
+        root.actionKind = ""
+        root.refresh()
+      }
     }
   }
 
   function disconnect(network) {
-    runNetworkAction("disconnect", network || connectedWifiNetwork, function(net) { net.disconnect() })
+    runNetworkAction("disconnect", network || connectedWifiNetwork, function(net) {
+      if (!wifiCliAvailable) {
+        net.disconnect()
+        return
+      }
+      runWifiHelper(net.name || "", {
+        action: "disconnect",
+        iface: wifiDevice && wifiDevice.name ? String(wifiDevice.name) : ""
+      })
+    })
   }
 
   // Disconnect from a row's SSID. Rows are primitive snapshots that can outlive
@@ -921,29 +1259,109 @@ Panel {
   }
 
   function forget(net) {
-    runNetworkAction("forget", net ? networkForSsid(net.ssid) : null, function(network) { network.forget() })
+    runNetworkAction("forget", net ? networkForSsid(net.ssid) : null, function(network) {
+      if (!wifiCliAvailable) {
+        network.forget()
+        return
+      }
+      var target = network.name || ""
+      runWifiHelper(target, {
+        action: "forget",
+        ssid: target
+      })
+    })
   }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  Component.onCompleted: refresh()
+  Process {
+    id: capabilitiesProc
+    property string output: ""
+    property bool streamDone: false
+    property int exitCodeValue: -1
+    function settle() {
+      if (!streamDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var raw = output
+      streamDone = false
+      exitCodeValue = -1
+      capabilitiesWatchdog.stop()
+      root.wifiCliProbed = true
+      if (code === 0) {
+        var parsed = Model.parseKeyValue(raw)
+        root.wifiCliAvailable = parsed.wifi_cli === "1"
+      }
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        capabilitiesProc.output = text
+        capabilitiesProc.streamDone = true
+        capabilitiesProc.settle()
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
+  }
 
+  Timer {
+    id: capabilitiesWatchdog
+    interval: 4000
+    onTriggered: if (capabilitiesProc.running) capabilitiesProc.running = false
+  }
+
+  Component.onCompleted: {
+    capabilitiesProc.output = ""
+    capabilitiesProc.streamDone = false
+    capabilitiesProc.exitCodeValue = -1
+    capabilitiesProc.command = ["python3", "-I", root.helperScript, "capabilities"]
+    capabilitiesProc.running = true
+    capabilitiesWatchdog.restart()
+    refresh()
+  }
+
+  // A refresh asked for while a probe runs is queued, and that probe's result
+  // is dropped: it may describe a modem that has since gone.
+  property bool mobileRefreshPending: false
   function refreshMobile() {
-    if (!mobileProc.running) mobileProc.running = true
+    mobileEventPendingSince = 0
+    mobileEventSettle.stop()
+    if (mobileProc.running) {
+      mobileRefreshPending = true
+      return
+    }
+    mobileProc.output = ""
+    mobileProc.streamDone = false
+    mobileProc.exitCodeValue = -1
+    mobileProc.command = ["python3", "-I", root.helperScript, "mobile-probe"]
+    mobileProc.running = true
+    mobileProbeWatchdog.restart()
+  }
+
+  // Debounce bursts of ModemManager events (400 ms) with a 2000 ms maximum
+  // wait so continuous events cannot starve probing indefinitely.
+  function scheduleMobileEventProbe() {
+    var now = Date.now()
+    if (mobileEventPendingSince === 0) mobileEventPendingSince = now
+    if (now - mobileEventPendingSince >= 2000) {
+      refreshMobile()
+    } else {
+      mobileEventSettle.restart()
+    }
   }
 
   // ModemManager can take half a minute after boot to find a modem, long
   // after the startup probe, and nothing else looks again until the panel
   // opens. A modem that then connects changes NetworkManager's connectivity,
-  // so look for one whenever it changes while none is known. Nothing runs
-  // while the connection stays as it is.
+  // so look again whenever it changes. That also catches a known modem that
+  // was unplugged while it carried the connection; its removal from
+  // ModemManager is caught by the event monitor below. Nothing runs while the
+  // connection stays as it is.
   readonly property int networkConnectivity: Networking.connectivity
-
-  // Omarchy 4.5's omarchy-network-status reads a modem's WWAN interface as
-  // Ethernet, so this plugin runs its own copy that knows the mobile type.
-  readonly property string networkStatusScript: decodeURIComponent(String(Qt.resolvedUrl("network-status")).replace(/^file:\/\//, ""))
-  onNetworkConnectivityChanged: if (!mobile.available) refreshMobile()
+  onNetworkConnectivityChanged: refreshMobile()
 
   function updateMobile(raw) {
     mobile = Model.parseMobileStatus(raw)
@@ -959,66 +1377,202 @@ Panel {
   // it was off).
   function toggleMobile() {
     if (!mobile.available || mobileActionKind !== "" || mobileActionProc.running) return
+    if (mobileStale || mobileUpdatedAt === 0 || (Date.now() - mobileUpdatedAt) > 90000) {
+      mobileStale = true
+      refreshMobile()
+      return
+    }
     mobileFailure = ""
     if (mobile.state === "connected" || mobile.state === "connecting") {
       mobileActionKind = "disconnect"
-      mobileActionProc.command = ["nmcli", "device", "disconnect", mobile.device]
+      mobileActionProc.payload = JSON.stringify({ device: String(mobile.device || "") })
+      mobileActionProc.command = ["python3", "-I", root.helperScript, "mobile-disconnect"]
     } else if (mobile.profileUuid) {
       mobileActionKind = "connect"
-      mobileActionProc.command = ["bash", "-c",
-        "nmcli radio wwan on && nmcli --wait 45 connection up uuid \"$1\" ifname \"$2\"",
-        "mobile-up", mobile.profileUuid, mobile.device]
+      mobileActionProc.payload = JSON.stringify({
+        uuid: String(mobile.profileUuid || ""),
+        device: String(mobile.device || "")
+      })
+      mobileActionProc.command = ["python3", "-I", root.helperScript, "mobile-connect"]
     } else {
-      mobileFailure = Commons.I18n.t("network.noMobileConnection", "No mobile connection set up")
+      mobileFailure = strings.t("network.noMobileConnection")
       return
     }
     mobileActionProc.running = true
+    mobileActionWatchdog.restart()
   }
 
   Process {
     id: mobileProc
-    command: ["bash", "-c", Model.mobileStatusScript]
+    property string output: ""
+    property bool streamDone: false
+    property int exitCodeValue: -1
+    function settle() {
+      if (!streamDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var raw = output
+      streamDone = false
+      exitCodeValue = -1
+      mobileProbeWatchdog.stop()
+      // Always publish valid snapshots and record failures before running any
+      // queued follow-up probe, so continuous ModemManager events can never
+      // starve reconciliation.
+      if (code === 0) {
+        root.mobileStale = false
+        root.mobileUpdatedAt = Date.now()
+        root.mobileReconcileBackoffMs = 10000
+        root.updateMobile(raw)
+        if (root.mobileAvailable && !mobileEvents.running && !mobileEventsRestart.running) {
+          root.mobileEventsQuickExits = 0
+          mobileEvents.running = true
+        }
+      } else {
+        root.mobileStale = true
+        mobileReconcileTimer.interval = root.mobileReconcileBackoffMs
+        root.mobileReconcileBackoffMs = Math.min(60000, root.mobileReconcileBackoffMs * 2)
+        mobileReconcileTimer.restart()
+      }
+      if (root.mobileRefreshPending) {
+        root.mobileRefreshPending = false
+        root.refreshMobile()
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.updateMobile(text)
+      onStreamFinished: {
+        mobileProc.output = text
+        mobileProc.streamDone = true
+        mobileProc.settle()
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
+  }
+
+  // Independent bounded reconciliation when a probe fails or the monitor
+  // exhausts retries, plus periodic reconciliation regardless of monitor
+  // liveness (every 15 s while open; every 60 s while a modem is active).
+  Timer {
+    id: mobileReconcileTimer
+    interval: 10000
+    repeat: false
+    onTriggered: root.refreshMobile()
+  }
+
+  Timer {
+    id: mobileOpenWatchdog
+    interval: 15000
+    repeat: true
+    running: root.opened
+    onTriggered: root.refreshMobile()
+  }
+
+  Timer {
+    id: mobileBackgroundReconcile
+    interval: 60000
+    repeat: true
+    running: root.mobileAvailable && !root.opened
+    onTriggered: root.refreshMobile()
+  }
+
+  Timer {
+    id: mobileProbeWatchdog
+    interval: 8000
+    onTriggered: {
+      if (mobileProc.running) mobileProc.running = false
     }
   }
 
   Process {
     id: mobileActionProc
+    property string payload: ""
+    stdinEnabled: true
     stderr: StdioCollector { id: mobileActionStderr; waitForEnd: true }
-    onExited: function(exitCode) {
-      if (exitCode !== 0) {
+    onStarted: {
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
+    onExited: function(exitCode, exitStatus) {
+      payload = ""
+      mobileActionWatchdog.stop()
+      if (exitStatus !== 0 || exitCode !== 0) {
         var kind = root.mobileActionKind
-        root.mobileFailure = kind === "disconnect" ? Commons.I18n.t("network.couldNotDisconnect", "Couldn't disconnect") : Commons.I18n.t("network.couldNotConnect", "Couldn't connect")
+        root.mobileFailure = kind === "disconnect" ? strings.t("network.couldNotDisconnect") : strings.t("network.couldNotConnect")
       }
       root.mobileActionKind = ""
       root.refresh()
     }
   }
 
+  Timer {
+    id: mobileActionWatchdog
+    interval: 58000
+    onTriggered: {
+      if (!mobileActionProc.running) return
+      var kind = root.mobileActionKind
+      mobileActionProc.payload = ""
+      mobileActionProc.running = false
+      root.mobileFailure = kind === "disconnect" ? strings.t("network.couldNotDisconnect") : strings.t("network.couldNotConnect")
+      root.mobileActionKind = ""
+      root.refresh()
+    }
+  }
+
   // NetworkManager's modem state doesn't reach Quickshell.Networking, so the
-  // panel follows ModemManager's D-Bus signals instead of polling. Only while
-  // a modem is present: the startup probe (and every open) finds one first.
-  // Bearer traffic counters tick constantly while connected, so only
-  // changes to what the row and bar icon show trigger a fresh probe.
+  // panel follows ModemManager's D-Bus signals via scripts/network_helper.py
+  // (which runs gdbus with PR_SET_PDEATHSIG(SIGKILL) and caps line memory).
+  // Only while a modem is present: the startup probe (and every open) finds
+  // one first.
   property real mobileEventsStartedAt: 0
   property int mobileEventsQuickExits: 0
+  property bool mobileEventsReconcileOnStart: false
+
+  onMobileAvailableChanged: {
+    if (mobileAvailable) {
+      mobileEventsQuickExits = 0
+      if (!mobileEvents.running) mobileEvents.running = true
+    } else {
+      mobileEventsRestart.stop()
+      mobileEventsReconcileOnStart = false
+      if (mobileEvents.running) mobileEvents.running = false
+    }
+  }
 
   Process {
     id: mobileEvents
-    command: ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"]
-    running: root.mobile.available
-    onRunningChanged: if (running) root.mobileEventsStartedAt = Date.now()
+    command: ["python3", "-I", root.helperScript, "mobile-monitor"]
+    running: false
+    onRunningChanged: {
+      if (running) {
+        root.mobileEventsStartedAt = Date.now()
+        if (root.mobileEventsReconcileOnStart) {
+          root.mobileEventsReconcileOnStart = false
+          mobileEventSettle.restart()
+        }
+      }
+    }
     // Started again when it ends, unless it keeps ending at once (ModemManager
     // gone), which would only respawn it forever.
     onExited: {
       root.mobileEventsQuickExits = Date.now() - root.mobileEventsStartedAt < 1000 ? root.mobileEventsQuickExits + 1 : 0
-      if (root.mobile.available && root.mobileEventsQuickExits < 5) mobileEventsRestart.start()
+      if (root.mobileAvailable) {
+        if (root.mobileEventsQuickExits < 5) {
+          root.mobileEventsReconcileOnStart = true
+          mobileEventsRestart.start()
+        } else {
+          // Monitor exhausted quick restarts: fall back to bounded periodic
+          // reconciliation so modem state cannot stay stale indefinitely.
+          mobileReconcileTimer.interval = root.mobileReconcileBackoffMs
+          root.mobileReconcileBackoffMs = Math.min(60000, root.mobileReconcileBackoffMs * 2)
+          mobileReconcileTimer.restart()
+        }
+      }
     }
     stdout: SplitParser {
       onRead: function(line) {
-        if (Model.isMobileStatusEvent(line)) mobileEventSettle.restart()
+        if (String(line || "").trim() === "event") root.scheduleMobileEventProbe()
       }
     }
   }
@@ -1026,7 +1580,7 @@ Panel {
   Timer {
     id: mobileEventsRestart
     interval: 2000
-    onTriggered: if (root.mobile.available && !mobileEvents.running) mobileEvents.running = true
+    onTriggered: if (root.mobileAvailable && !mobileEvents.running) mobileEvents.running = true
   }
 
   // A connect or disconnect walks the modem through several states within a
@@ -1047,21 +1601,82 @@ Panel {
   // Pulls everything we want about the active route's interface in one shot.
   Process {
     id: detailsProc
-    command: [root.networkStatusScript, "--verbose"]
+    property string output: ""
+    property bool streamDone: false
+    property int exitCodeValue: -1
+    function settle() {
+      if (!streamDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var raw = output
+      streamDone = false
+      exitCodeValue = -1
+      detailsWatchdog.stop()
+      // Fail-safe: preserve last known details on transient helper failure.
+      if (code === 0) root.updateDetails(raw)
+    }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.updateDetails(text)
+      onStreamFinished: {
+        detailsProc.output = text
+        detailsProc.streamDone = true
+        detailsProc.settle()
+      }
     }
+    onExited: function(exitCode, exitStatus) {
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
+  }
+
+  Timer {
+    id: detailsWatchdog
+    interval: 6000
+    onTriggered: if (detailsProc.running) detailsProc.running = false
   }
 
   // Reads the in-use access point's strength without triggering a scan, for
   // the connected network that has none of its own (see signalStrength).
   Process {
     id: activeApSignalProc
-    command: ["nmcli", "-t", "-f", "IN-USE,SIGNAL", "device", "wifi", "list", "ifname", root.wifiDevice ? root.wifiDevice.name : "", "--rescan", "no"]
+    property string payload: ""
+    property string output: ""
+    property bool streamDone: false
+    property int exitCodeValue: -1
+    stdinEnabled: true
+    function settle() {
+      if (!streamDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var raw = output
+      streamDone = false
+      exitCodeValue = -1
+      activeApSignalWatchdog.stop()
+      if (code === 0) root.finishActiveApSignal(raw)
+    }
+    onStarted: {
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.finishActiveApSignal(text)
+      onStreamFinished: {
+        activeApSignalProc.output = text
+        activeApSignalProc.streamDone = true
+        activeApSignalProc.settle()
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      payload = ""
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
+  }
+
+  Timer {
+    id: activeApSignalWatchdog
+    interval: 6000
+    onTriggered: {
+      activeApSignalProc.payload = ""
+      if (activeApSignalProc.running) activeApSignalProc.running = false
     }
   }
 
@@ -1095,18 +1710,91 @@ Panel {
 
   Process {
     id: dnsProc
+    property int requestGen: -1
+    property string output: ""
+    property bool streamDone: false
+    property int exitCodeValue: -1
+    function settle() {
+      if (!streamDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var raw = output
+      var gen = requestGen
+      streamDone = false
+      exitCodeValue = -1
+      dnsWatchdog.stop()
+      if (gen !== root.dnsGeneration) return
+      if (code === 0 && raw.trim() !== "") {
+        root.dnsReconcileFailed = false
+        root.dnsReconcileBackoffMs = 5000
+        root.updateDns(raw)
+      } else {
+        root.dnsReconcileFailed = true
+        if (root.opened) {
+          dnsReconcileTimer.interval = root.dnsReconcileBackoffMs
+          root.dnsReconcileBackoffMs = Math.min(30000, root.dnsReconcileBackoffMs * 2)
+          dnsReconcileTimer.restart()
+        }
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.updateDns(text)
+      onStreamFinished: {
+        dnsProc.output = text
+        dnsProc.streamDone = true
+        dnsProc.settle()
+      }
     }
+    onExited: function(exitCode, exitStatus) {
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
+  }
+
+  Timer {
+    id: dnsWatchdog
+    interval: 6000
+    onTriggered: if (dnsProc.running) dnsProc.running = false
+  }
+
+  Timer {
+    id: dnsReconcileTimer
+    interval: 5000
+    repeat: false
+    onTriggered: if (root.opened && root.pendingDnsProvider === "") root.refreshDns()
   }
 
   Process {
     id: bandProc
+    property string output: ""
+    property bool streamDone: false
+    property int exitCodeValue: -1
+    function settle() {
+      if (!streamDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var raw = output
+      streamDone = false
+      exitCodeValue = -1
+      bandWatchdog.stop()
+      if (code === 0) root.updateBand(raw)
+    }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.updateBand(text)
+      onStreamFinished: {
+        bandProc.output = text
+        bandProc.streamDone = true
+        bandProc.settle()
+      }
     }
+    onExited: function(exitCode, exitStatus) {
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
+  }
+
+  Timer {
+    id: bandWatchdog
+    interval: 7000
+    onTriggered: if (bandProc.running) bandProc.running = false
   }
 
   // Slower than detailsPoll on purpose: this shells out to nmcli several times,
@@ -1116,33 +1804,59 @@ Panel {
     interval: 4000
     repeat: true
     running: root.opened
-    onTriggered: {
-      if (bandProc.running) return
-      bandProc.command = ["omarchy-network-band"]
-      bandProc.running = true
-    }
+    onTriggered: root.refreshBand()
   }
 
-  // Action runner for DNS provider changes. Wi-Fi actions use the
-  // Quickshell.Networking NetworkManager backend directly.
+  // Action runner for DNS provider and Wi-Fi band changes.
   Process {
     id: actionProc
+    property string payload: ""
+    stdinEnabled: true
     stdout: StdioCollector { id: actionStdout; waitForEnd: true }
     stderr: StdioCollector { id: actionStderr; waitForEnd: true }
-    onExited: function(exitCode) {
+    onStarted: {
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
+    onExited: function(exitCode, exitStatus) {
+      payload = ""
+      actionProcWatchdog.stop()
+      var ok = exitStatus === 0 && exitCode === 0
       if (root.pendingDnsProvider !== "") {
-        if (exitCode === 0) root.dnsProvider = root.pendingDnsProvider
+        if (ok) root.dnsProvider = root.pendingDnsProvider
         root.pendingDnsProvider = ""
+        root.dnsGeneration++
+        if (dnsProc.running) dnsProc.running = false
+        root.refreshDns()
       }
       if (root.pendingBand !== "") {
         // A refused or reverted pin leaves bandSelected alone, so the pills
         // keep showing what is actually in force rather than what was asked.
-        if (exitCode === 0) root.bandSelected = root.pendingBand
+        if (ok) root.bandSelected = root.pendingBand
         root.pendingBand = ""
         // The panel stayed open through the reconnect, so pull fresh state now
         // instead of leaving stale readings until the next poll tick.
         root.refresh()
       }
+    }
+  }
+
+  Timer {
+    id: actionProcWatchdog
+    interval: 65000
+    onTriggered: {
+      if (!actionProc.running) return
+      var hadDns = root.pendingDnsProvider !== ""
+      actionProc.payload = ""
+      actionProc.running = false
+      root.pendingDnsProvider = ""
+      root.pendingBand = ""
+      if (hadDns) {
+        root.dnsGeneration++
+        if (dnsProc.running) dnsProc.running = false
+        root.refreshDns()
+      }
+      root.refresh()
     }
   }
 
@@ -1153,7 +1867,7 @@ Panel {
     interval: 1500
     repeat: true
     running: root.opened
-    onTriggered: if (!detailsProc.running) detailsProc.running = true
+    onTriggered: root.refreshDetails()
   }
 
   Timer {
@@ -1189,25 +1903,49 @@ Panel {
     }
   }
 
+  function finishActionTimeout() {
+    if (!root.actionKind) return
+    var reason
+    if (root.actionKind === "connect") reason = strings.t("network.timedOutConnecting")
+    else if (root.actionKind === "disconnect") reason = strings.t("network.timedOutDisconnecting")
+    else reason = strings.t("network.timedOutForgetting")
+    root.failureSsid = root.actionSsid
+    root.failureKind = root.actionKind
+    root.failureReason = reason
+    root.actionSsid = ""
+    root.actionKind = ""
+    root.refresh()
+  }
+
   Timer {
     id: actionTimeout
-    // Must outlast NetworkManager's 25s supplicant timeout: a wrong saved
-    // PSK fails with WifiAuthTimeout at ~25s, and that failure has to land
-    // while the action is still tracked to show "Wrong password" and reopen
-    // the passphrase prompt.
-    interval: 30000
+    // Must outlast both NetworkManager's 25s supplicant timeout and
+    // omarchy-network-wifi's 28s nmcli wait + cleanup so the CLI settles and
+    // rolls back on its own; if this fires while wifiAction is still running,
+    // signal SIGTERM and wait for cleanup to exit before releasing the action.
+    interval: 35000
     repeat: false
     onTriggered: {
       if (!root.actionKind) return
-      var reason
-      if (root.actionKind === "connect") reason = Commons.I18n.t("network.timedOutConnecting")
-      else if (root.actionKind === "disconnect") reason = Commons.I18n.t("network.timedOutDisconnecting")
-      else reason = Commons.I18n.t("network.timedOutForgetting")
-      root.failureSsid = root.actionSsid
-      root.failureReason = reason
-      root.actionSsid = ""
-      root.actionKind = ""
-      root.refresh()
+      wifiActionFailDelay.stop()
+      if (wifiAction.running) {
+        wifiAction.timedOut = true
+        wifiAction.signal(15)
+        actionCancelFallback.restart()
+        return
+      }
+      root.finishActionTimeout()
+    }
+  }
+
+  Timer {
+    id: actionCancelFallback
+    interval: 12000
+    repeat: false
+    onTriggered: {
+      wifiAction.timedOut = false
+      wifiAction.running = false
+      root.finishActionTimeout()
     }
   }
 
@@ -1217,8 +1955,8 @@ Panel {
     bar: root.bar
     text: root.icon
     active: root.restricted
-    tooltipText: root.hasCaptivePortal ? Commons.I18n.t("network.signInToNetwork")
-      : (root.restricted ? Commons.I18n.t("network.limitedAccess") : "")
+    tooltipText: root.hasCaptivePortal ? strings.t("network.signInToNetwork")
+      : (root.restricted ? strings.t("network.limitedAccess") : "")
 
     onPressed: function(b) {
       if (root.opened) root.close()
@@ -1242,6 +1980,7 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
+    onVisibleChanged: if (!visible && !root.opened) root.releaseScanner()
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(380))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
@@ -1397,9 +2136,10 @@ Panel {
 
           PanelActionButton {
             id: qrAction
-            visible: root.canShareWifi
+            visible: root.canShareWifi || (root.switchingNetwork && root.switchHeldQr)
+            enabled: root.canShareWifi
             iconText: "󰐲"
-            tooltipText: Commons.I18n.t("network.showQrCode")
+            tooltipText: strings.t("network.showQrCode")
             foreground: root.bar.foreground
             fontFamily: root.bar.fontFamily
             fontSize: Style.font.subtitle * 1.5
@@ -1411,9 +2151,10 @@ Panel {
 
           PanelActionButton {
             id: speedAction
-            visible: root.canRunSpeedTest
+            visible: root.canRunSpeedTest || (root.switchingNetwork && root.switchHeldSpeed)
+            enabled: root.canRunSpeedTest
             iconText: "󰓅"
-            tooltipText: Commons.I18n.t("network.runSpeedTest")
+            tooltipText: strings.t("network.runSpeedTest")
             foreground: root.bar.foreground
             fontFamily: root.bar.fontFamily
             fontSize: Style.font.subtitle * 1.5
@@ -1444,7 +2185,7 @@ Panel {
         Column {
           id: heroLabels
           anchors.left: heroIcon.right
-          anchors.leftMargin: Style.space(14)
+          anchors.leftMargin: Style.heroTitleInset(heroIcon.width)
           anchors.right: parent.right
           anchors.rightMargin: heroActions.width > 0 ? heroActions.width + Style.space(12) : 0
           anchors.verticalCenter: parent.verticalCenter
@@ -1458,17 +2199,22 @@ Panel {
             width: parent.width
 
             readonly property string title: {
+              if (root.switchingNetwork) return root.actionSsid || strings.t("network.hidden")
               // The HTTP restriction does not undo association. Show the live
               // SSID even before route/details polling has returned anything.
               if (root.kind === "wifi" && root.connectedWifiNetwork) return root.connectedWifiNetwork.name || "Wi-Fi"
               if (root.info.type === "wifi") return root.info.ssid || "Wi-Fi"
-              if (root.info.type === "ethernet") return Commons.I18n.t("network.ethernet")
-              if (root.info.type === "mobile") return Model.mobileTitle(root.mobile, Commons.I18n.t)
-              return root.info.iface || (root.kind === "disconnected" ? Commons.I18n.t("network.disconnected") : Commons.I18n.t("network.noConnection"))
+              if (root.info.type === "ethernet") return strings.t("network.ethernet")
+              if (root.info.type === "mobile") return root.mobileMatchesActive
+                ? Model.mobileTitle(root.mobile, root.tr)
+                : strings.t("network.mobileBroadband")
+              return root.info.iface || (root.kind === "disconnected" ? strings.t("network.disconnected") : strings.t("network.noConnection"))
             }
-            readonly property string detail: root.info.type === "mobile"
-              ? Model.mobileTechLabel(root.mobile.tech).toLowerCase()
-              : root.headerDetail()
+            readonly property string detail: root.switchingNetwork
+              ? ""
+              : root.info.type === "mobile"
+                ? (root.mobileMatchesActive ? Model.mobileTechLabel(root.mobile.tech).toLowerCase() : "")
+                : root.headerDetail()
 
             text: heroSsid.detail !== "" ? heroSsid.title + " (" + heroSsid.detail + ")" : heroSsid.title
             color: root.bar.foreground
@@ -1484,15 +2230,16 @@ Panel {
             width: parent.width
             text: {
               // The sign-in button right below already says what a portal needs.
+              if (root.switchingNetwork) return strings.t("network.connecting").toUpperCase()
               if (root.hasCaptivePortal) return ""
-              if (root.restricted) return Commons.I18n.t("network.limitedAccessHeader")
+              if (root.restricted) return strings.t("network.limitedAccessHeader")
               if (root.info.type === "wifi") {
                 if (root.canDisconnect) return root.connectionPhrase.toUpperCase()
-                if (root.kind === "disconnected") return Commons.I18n.t("network.notConnected")
+                if (root.kind === "disconnected") return strings.t("network.notConnected")
                 return ""
               }
               if (root.info.type === "ethernet" || root.info.type === "mobile") return root.connectionPhrase.toUpperCase()
-              if (root.kind === "disconnected") return Commons.I18n.t("network.notConnected")
+              if (root.kind === "disconnected") return strings.t("network.notConnected")
               return ""
             }
             visible: text !== ""
@@ -1511,7 +2258,7 @@ Panel {
         id: portalAction
         visible: root.hasCaptivePortal
         width: parent.width
-        text: Commons.I18n.t("network.openCaptivePortal")
+        text: strings.t("network.openCaptivePortal")
         iconText: "󰏌"
         foreground: root.bar.urgent
         accent: root.bar.urgent
@@ -1530,7 +2277,10 @@ Panel {
 
       // Connection details: transfer metrics first, then IP/Gateway.
       Column {
-        visible: !!root.info.iface
+        // Held while connected but before the details poll has answered
+        // (just opened, or a switch that has just landed) as well as through
+        // a switch, so the grid never drops out for a beat and comes back.
+        visible: !!root.info.iface || root.kind !== "disconnected" || root.switchingNetwork
         width: parent.width
         spacing: Style.spacing.labelGap
 
@@ -1544,38 +2294,38 @@ Panel {
           // opened, once the first probe returned, shoving everything below
           // them down. They now hold their place and read "--" until there is
           // a sample, and while the internet is out of reach.
-          InfoLabel { text: Commons.I18n.t("network.ping") }
+          InfoLabel { text: strings.t("network.ping") }
           DetailValue {
             text: root.formatPingLatency(root.internetPingLatency)
             color: root.hasInternetPing && root.internetPingPacketLoss > 0 ? root.bar.urgent : root.bar.foreground
           }
-          InfoLabel { text: Commons.I18n.t("network.packetLoss") }
+          InfoLabel { text: strings.t("network.packetLoss") }
           DetailValue {
             text: root.formatPacketLoss(root.internetPingPacketLoss)
             color: root.hasInternetPing && root.internetPingPacketLoss > 0 ? root.bar.urgent : root.bar.foreground
           }
 
-          InfoLabel { text: Commons.I18n.t("network.receiving") }
+          InfoLabel { text: strings.t("network.receiving") }
           DetailValue { text: root.hasTransferStats ? root.formatRate(root.downloadRate) : "--" }
-          InfoLabel { text: Commons.I18n.t("network.sending") }
+          InfoLabel { text: strings.t("network.sending") }
           DetailValue { text: root.hasTransferStats ? root.formatRate(root.uploadRate) : "--" }
 
-          InfoLabel { text: Commons.I18n.t("network.downloaded") }
+          InfoLabel { text: strings.t("network.downloaded") }
           DetailValue { text: root.hasTransferStats ? root.formatBytes(parseFloat(root.info.rx_bytes || "0")) : "--" }
-          InfoLabel { text: Commons.I18n.t("network.uploaded") }
+          InfoLabel { text: strings.t("network.uploaded") }
           DetailValue { text: root.hasTransferStats ? root.formatBytes(parseFloat(root.info.tx_bytes || "0")) : "--" }
 
-          InfoLabel { text: Commons.I18n.t("network.ipAddress") }
+          InfoLabel { text: strings.t("network.ipAddress") }
           DetailValue {
             text: root.info.ip || "--"
             copyable: !!root.info.ip
-            tooltipText: Commons.I18n.t("network.copyIp")
+            tooltipText: strings.t("network.copyIp")
           }
-          InfoLabel { text: Commons.I18n.t("network.gateway") }
+          InfoLabel { text: strings.t("network.gateway") }
           DetailValue {
             text: root.info.gateway || "--"
             copyable: !!root.info.gateway
-            tooltipText: Commons.I18n.t("network.copyGateway")
+            tooltipText: strings.t("network.copyGateway")
           }
         }
       }
@@ -1616,7 +2366,7 @@ Panel {
 
             PanelSectionHeader {
               id: bandAutoLabel
-              text: Commons.I18n.t("network.automatic")
+              text: strings.t("network.automatic")
               foreground: root.bar.foreground
               fontFamily: root.bar.fontFamily
               anchors.verticalCenter: parent.verticalCenter
@@ -1649,8 +2399,8 @@ Panel {
               PanelToolTip {
                 visible: bandAutoSwitch.containsMouse
                 text: root.bandPinned
-                  ? Commons.I18n.t("network.bandAutoTooltip")
-                  : Commons.I18n.t("network.stayOnBand").arg(root.bandLabel(root.bandCurrent))
+                  ? strings.t("network.bandAutoTooltip")
+                  : strings.t("network.stayOnBand").arg(root.bandLabel(root.bandCurrent))
                 fontFamily: root.bar.fontFamily
               }
             }
@@ -1721,7 +2471,7 @@ Panel {
         spacing: Style.space(10)
 
         PanelSectionHeader {
-          text: Commons.I18n.t("network.dnsProvider")
+          text: strings.t("network.dnsProvider")
           foreground: root.bar.foreground
           fontFamily: root.bar.fontFamily
         }
@@ -1731,39 +2481,21 @@ Panel {
           width: parent.width
           spacing: Style.space(6)
 
-          readonly property int count: 4
+          readonly property int count: root.dnsProviders.length
           readonly property real cellWidth: (width - spacing * (count - 1)) / count
 
-          DnsProviderPill {
-            provider: "DHCP"
-            index: 0
-            tooltipText: Commons.I18n.t("network.dnsFromDhcp")
-            width: dnsRow.cellWidth
-            onClicked: root.setDns(provider)
-          }
+          Repeater {
+            model: root.dnsProviders
 
-          DnsProviderPill {
-            provider: "Cloudflare"
-            index: 1
-            tooltipText: Commons.I18n.t("network.setDnsTo").arg("Cloudflare")
-            width: dnsRow.cellWidth
-            onClicked: root.setDns(provider)
-          }
-
-          DnsProviderPill {
-            provider: "Google"
-            index: 2
-            tooltipText: Commons.I18n.t("network.setDnsTo").arg("Google")
-            width: dnsRow.cellWidth
-            onClicked: root.setDns(provider)
-          }
-
-          DnsProviderPill {
-            provider: "Custom"
-            index: 3
-            tooltipText: Commons.I18n.t("network.setCustomDns")
-            width: dnsRow.cellWidth
-            onClicked: root.setDns(provider)
+            DnsProviderPill {
+              required property string modelData
+              provider: modelData
+              tooltipText: modelData === "DHCP" ? strings.t("network.dnsFromDhcp")
+                : modelData === "Custom" ? strings.t("network.setCustomDns")
+                : strings.t("network.setDnsTo").arg(modelData)
+              width: dnsRow.cellWidth
+              onClicked: root.setDns(provider)
+            }
           }
         }
       }
@@ -1776,7 +2508,7 @@ Panel {
 
       PanelSectionHeader {
         visible: root.mobile.available
-        text: Commons.I18n.t("network.mobileBroadbandHeader", "MOBILE BROADBAND")
+        text: strings.t("network.mobileBroadbandHeader")
         foreground: root.bar.foreground
         fontFamily: root.bar.fontFamily
       }
@@ -1795,7 +2527,7 @@ Panel {
 
       PanelSectionHeader {
         visible: root.wifiStationAvailable && root.scanning
-        text: Commons.I18n.t("network.scanningWifi")
+        text: strings.t("network.scanningWifi")
         foreground: root.bar.foreground
         fontFamily: root.bar.fontFamily
       }
@@ -1809,7 +2541,7 @@ Panel {
         id: networkList
         visible: root.wifiStationAvailable
         width: parent.width
-        height: Math.min(contentHeight, Style.space(240))
+        height: Math.min(contentHeight, Style.space(252))
         spacing: Style.space(4)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -1831,10 +2563,20 @@ Panel {
           width: ListView.view.width
           height: delegateColumn.implicitHeight
 
+          // Opening the passphrase prompt grows the row, which can push the
+          // field below the list's clip on the bottom rows; scroll it in.
+          function revealPrompt() {
+            if (row.isPasswordOpen) networkList.positionViewAtIndex(index, ListView.Contain)
+          }
+          onHeightChanged: if (row.isPasswordOpen) Qt.callLater(revealPrompt)
+
           Column {
             id: delegateColumn
             width: parent.width
             spacing: Style.space(4)
+            // A header that follows rows needs air above it, or it reads as
+            // a caption for the row it sits under.
+            topPadding: index > 0 && sectionTitle !== "" ? Style.space(8) : 0
 
             PanelSectionHeader {
               visible: sectionTitle !== ""
@@ -1886,6 +2628,7 @@ Panel {
       if (!isHovered) return
       root.cursorActive = true
       root.focusSection = "band"
+      root.bandAutoFocused = false
       root.bandIndex = pill.slot
     }
   }
@@ -1898,7 +2641,7 @@ Panel {
     required property string provider
     required property int index
 
-    text: provider === "Custom" ? Commons.I18n.t("network.dnsCustom") : provider
+    text: provider === "Custom" ? strings.t("network.dnsCustom") : provider
     fontSize: Style.font.bodySmall
     foreground: root.bar.foreground
     fontFamily: root.bar.fontFamily
@@ -1952,9 +2695,8 @@ Panel {
     readonly property bool isPasswordOpen: root.passwordSsid !== "" && root.passwordSsid === (net ? net.ssid : "")
 
     function submitCredentials() {
-      if (!net || root.busy || root.passwordText.length === 0) return
-      if (!isEnterprise) return root.connectWithPassphrase(net.ssid, root.passwordText)
-      if (root.identityText.length > 0) root.connectEnterprise(net.ssid, root.identityText, root.passwordText)
+      if (!net || root.busy || root.passwordText.length === 0 || isEnterprise) return
+      root.connectWithPassphrase(net.ssid, root.passwordText)
     }
 
     Connections {
@@ -1965,28 +2707,19 @@ Panel {
         // failNetworkAction, which clears the action state.
         var ours = root.actionKind === "connect" && root.actionSsid === (row.net.ssid || "")
         root.failNetworkAction(root.networkForSsid(row.net.ssid), reason)
-        if (ours && root.shouldRepromptPassphrase(reason, row.requiresCredentials)) root.openPasswordPrompt(row.net.ssid)
-      }
-      function onConnectedChanged() {
-        if (row.net) root.checkActionCompletion(root.networkForSsid(row.net.ssid))
-      }
-      function onKnownChanged() {
-        if (row.net) root.checkActionCompletion(root.networkForSsid(row.net.ssid))
-      }
-      function onStateChangingChanged() {
-        if (row.net) root.checkActionCompletion(root.networkForSsid(row.net.ssid))
+        if (ours && !row.isEnterprise && root.shouldRepromptPassphrase(reason, row.requiresCredentials)) root.openPasswordPrompt(row.net.ssid)
       }
     }
 
     readonly property string statusText: {
       if (!net) return ""
       if (isPasswordOpen) return ""
-      if (isBusy && root.actionKind === "connect") return Commons.I18n.t("network.connecting")
-      if (isBusy && root.actionKind === "disconnect") return Commons.I18n.t("network.disconnecting")
-      if (isBusy && root.actionKind === "forget") return Commons.I18n.t("network.forgetting")
-      if (isFailed) return root.failureReason || Commons.I18n.t("network.failed")
-      if (isConnected && root.kind === "wifi" && root.hasCaptivePortal) return Commons.I18n.t("network.signInRequired")
-      if (isConnected) return Commons.I18n.t("network.connected")
+      if (isBusy && root.actionKind === "connect") return strings.t("network.connecting")
+      if (isBusy && root.actionKind === "disconnect") return strings.t("network.disconnecting")
+      if (isBusy && root.actionKind === "forget") return strings.t("network.forgetting")
+      if (isFailed) return root.failureReason || strings.t("network.failed")
+      if (isConnected && root.kind === "wifi" && root.hasCaptivePortal) return strings.t("network.signInRequired")
+      if (isConnected) return strings.t("network.connected")
       return ""
     }
 
@@ -1999,6 +2732,13 @@ Panel {
     }
 
     implicitHeight: rowBody.implicitHeight + (isPasswordOpen ? passwordPanel.implicitHeight + Style.spacing.md : 0)
+    // The prompt slides open and shut instead of jumping, cropped meanwhile.
+    // Both ways take the same time: moving the prompt to another row shrinks
+    // one while the other grows, so the list's total height holds still.
+    clip: true
+    Behavior on implicitHeight {
+      NumberAnimation { duration: Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+    }
 
     MouseArea {
       id: rowMouse
@@ -2008,7 +2748,7 @@ Panel {
       height: rowBody.implicitHeight
       hoverEnabled: true
       acceptedButtons: Qt.LeftButton
-      cursorShape: Qt.PointingHandCursor
+      cursorShape: row.isPasswordOpen ? Qt.ArrowCursor : Qt.PointingHandCursor
       enabled: !root.busy
 
       // Move the cursor here when the mouse enters; mouse leaving doesn't
@@ -2024,8 +2764,13 @@ Panel {
         root.focusSection = "wifi"
         root.selectedIndex = row.index
         root.wifiActionFocused = false
+        if (row.isPasswordOpen) return
         if (row.isConnected) {
           root.disconnectRow(row.net.ssid)
+          return
+        }
+        if (row.isEnterprise && !row.isKnown) {
+          root.rejectUnconfiguredEnterprise(row.net.ssid)
           return
         }
         if (row.requiresCredentials && !row.isKnown) {
@@ -2103,7 +2848,7 @@ Panel {
 
         PanelToolTip {
           visible: rightMouse.containsMouse || row.forgetFocused
-          text: Commons.I18n.t("network.forgetNetwork")
+          text: strings.t("network.forgetNetwork")
           fontFamily: root.bar.fontFamily
         }
       }
@@ -2119,7 +2864,7 @@ Panel {
 
         Text {
           textFormat: Text.PlainText
-          text: row.net ? (row.net.ssid || Commons.I18n.t("network.hidden")) : ""
+          text: row.net ? (row.net.displayName || strings.t("network.hidden")) : ""
           color: root.bar.foreground
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.body
@@ -2162,50 +2907,42 @@ Panel {
     // connect; Esc cancels back to the row.
     Item {
       id: passwordPanel
-      visible: row.isPasswordOpen
+      visible: opacity > 0
+      opacity: row.isPasswordOpen ? 1 : 0
+      Behavior on opacity {
+        NumberAnimation { duration: Style.duration(row.isPasswordOpen ? 180 : 90); easing.type: Easing.OutCubic }
+      }
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.top: rowMouse.bottom
       anchors.leftMargin: Style.space(10)
       anchors.rightMargin: Style.space(10)
       anchors.topMargin: Style.space(4)
-      implicitHeight: (idField.visible ? idField.implicitHeight + Style.space(4) : 0) + pwField.implicitHeight + Style.spacing.rowGap
+      implicitHeight: pwField.implicitHeight + Style.spacing.rowGap
       height: implicitHeight
 
-      TextField {
-        id: idField
-        visible: row.isEnterprise && !row.isBusy && !row.isFailed
-        anchors.left: parent.left
-        anchors.right: connectPwBtn.left
-        anchors.top: parent.top
-        anchors.rightMargin: Style.space(6)
-        placeholderText: Commons.I18n.t("network.identity")
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-        foreground: root.bar.foreground
-        horizontalPadding: Style.spacing.controlGap
-        verticalPadding: Style.spacing.controlPaddingY
-        enabled: !row.isBusy
-        text: row.isPasswordOpen ? root.identityText : ""
+      // Show-password toggle; every prompt opens masked again. Reset on
+      // close, not when the fade-out ends, or reopening mid-fade stays clear.
+      property bool revealed: false
+      readonly property bool open: row.isPasswordOpen
+      onOpenChanged: if (!open) revealed = false
 
-        onAccepted: pwField.forceActiveFocus()
-        onTextChanged: if (row.isPasswordOpen && text !== root.identityText) root.identityText = text
-        Keys.onEscapePressed: root.cancelPasswordPrompt()
-
-        onVisibleChanged: if (visible) Qt.callLater(forceActiveFocus)
-        Component.onCompleted: if (visible) Qt.callLater(forceActiveFocus)
-      }
-
-      TextField {
+      BoundedPasswordField {
         id: pwField
+        live: root.opened && row.isPasswordOpen
         visible: !row.isBusy && !row.isFailed
         anchors.left: parent.left
-        anchors.right: connectPwBtn.left
+        anchors.right: pwActions.left
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Style.spacing.rowGap / 2
         anchors.rightMargin: Style.space(6)
         password: true
-        placeholderText: Commons.I18n.t("network.passphrase")
+        revealed: passwordPanel.revealed
+        placeholderText: strings.t("network.passphrase")
+        cutLabel: strings.t("common.cut")
+        copyLabel: strings.t("common.copy")
+        pasteLabel: strings.t("common.paste")
+        selectAllLabel: strings.t("common.selectAll")
         font.family: Style.font.family
         font.pixelSize: Style.font.body
         foreground: root.bar.foreground
@@ -2218,8 +2955,8 @@ Panel {
         onTextChanged: if (row.isPasswordOpen && text !== root.passwordText) root.passwordText = text
         Keys.onEscapePressed: root.cancelPasswordPrompt()
 
-        onVisibleChanged: if (visible && !row.isEnterprise) Qt.callLater(forceActiveFocus)
-        Component.onCompleted: if (visible && !row.isEnterprise) Qt.callLater(forceActiveFocus)
+        onVisibleChanged: if (visible) Qt.callLater(forceActiveFocus)
+        Component.onCompleted: if (visible) Qt.callLater(forceActiveFocus)
       }
 
       BorderSurface {
@@ -2238,27 +2975,46 @@ Panel {
           anchors.fill: parent
           horizontalAlignment: Text.AlignHCenter
           verticalAlignment: Text.AlignVCenter
-          text: row.isFailed ? Commons.I18n.t("network.wrongPassword") : Commons.I18n.t("network.connecting")
+          text: row.isFailed ? strings.t("network.wrongPassword") : strings.t("network.connecting")
           color: row.isFailed ? root.bar.urgent : root.bar.foreground
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.bodySmall
         }
       }
 
-      // 22×22 right-anchored to line up with lockIndicator above. Esc closes
-      // the prompt (handled by pwField.Keys.onEscapePressed)
-      // so there's no separate cancel button.
-      PanelActionButton {
-        id: connectPwBtn
+      // Not focus targets, so typing carries on in pwField after a click.
+      Row {
+        id: pwActions
         visible: !row.isBusy && !row.isFailed
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        enabled: row.net && pwField.text.length > 0 && (!row.isEnterprise || idField.text.length > 0)
-        iconText: "󰄬"
-        tooltipText: Commons.I18n.t("network.connect")
-        foreground: root.bar.foreground
-        fontFamily: root.bar.fontFamily
-        onClicked: row.submitCredentials()
+        spacing: Style.space(2)
+
+        PanelActionButton {
+          iconText: passwordPanel.revealed ? "󰈉" : "󰈈"
+          tooltipText: passwordPanel.revealed ? strings.t("network.hidePassword") : strings.t("network.showPassword")
+          foreground: root.bar.foreground
+          fontFamily: root.bar.fontFamily
+          onClicked: passwordPanel.revealed = !passwordPanel.revealed
+        }
+
+        PanelActionButton {
+          enabled: row.net && pwField.text.length > 0 && !row.isEnterprise
+          iconText: "󰄬"
+          tooltipText: strings.t("network.connect")
+          foreground: root.bar.foreground
+          fontFamily: root.bar.fontFamily
+          onClicked: row.submitCredentials()
+        }
+
+        PanelActionButton {
+          iconText: "✕"
+          fontSize: Style.font.bodySmall
+          tooltipText: strings.t("common.cancel")
+          foreground: root.bar.foreground
+          fontFamily: root.bar.fontFamily
+          onClicked: root.cancelPasswordPrompt()
+        }
       }
     }
   }
@@ -2274,12 +3030,13 @@ Panel {
     readonly property bool usable: !!root.mobile.radioEnabled && root.mobile.state !== "unavailable"
     readonly property string statusText: {
       if (root.mobileFailure !== "") return root.mobileFailure
-      if (root.mobileActionKind === "connect") return Commons.I18n.t("network.connecting")
-      if (root.mobileActionKind === "disconnect") return Commons.I18n.t("network.disconnecting")
-      return Model.mobileDetail(root.mobile, Commons.I18n.t, Commons.I18n.formatNumber)
+      if (root.mobileActionKind === "connect") return strings.t("network.connecting")
+      if (root.mobileActionKind === "disconnect") return strings.t("network.disconnecting")
+      if (root.mobileStale) return strings.t("network.mobileStale")
+      return Model.mobileDetail(root.mobile, root.tr, Commons.I18n.formatNumber)
     }
     readonly property color statusColor: {
-      if (root.mobileFailure !== "") return root.bar.urgent
+      if (root.mobileFailure !== "" || root.mobileStale) return root.bar.urgent
       if (isConnected || isBusy) return root.bar.foreground
       return Qt.darker(root.bar.foreground, 1.5)
     }
@@ -2335,7 +3092,7 @@ Panel {
 
         Text {
           textFormat: Text.PlainText
-          text: Model.mobileTitle(root.mobile, Commons.I18n.t)
+          text: Model.mobileTitle(root.mobile, root.tr)
           color: root.bar.foreground
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.body
@@ -2358,7 +3115,7 @@ Panel {
 
   component DetailValue: InfoValue {
     property bool copyable: false
-    property string tooltipText: Commons.I18n.t("network.copyToClipboard")
+    property string tooltipText: strings.t("network.copyToClipboard")
 
     Layout.fillWidth: true
     horizontalAlignment: Text.AlignRight

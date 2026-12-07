@@ -14,9 +14,16 @@ function parseNetworkStatus(raw) {
   }
 }
 
+// NetworkManager turns dBm into its 0-100 strength with two formulas: scan
+// results map -100..-40 dBm linearly onto 0..100, and the connected access
+// point's station refresh uses dBm + 120 (floor 30 at -90 dBm). The same link
+// reads 83 after a scan and 70 between scans at -50 dBm. The two only meet at
+// -70 dBm, so every cut-off leaves a few dB where they disagree; these keep
+// those bands to about 4 dB: full from -60 dBm (-64 for scan results), three
+// from -70, two from -80 (-76), one down to about -90.
 function wifiIconFor(strength) {
   var icons = ["󰤯", "󰤟", "󰤢", "󰤥", "󰤨"]
-  var index = Math.max(0, Math.min(4, Math.ceil(strength / 20) - 1))
+  var index = strength >= 60 ? 4 : strength >= 50 ? 3 : strength >= 40 ? 2 : strength >= 15 ? 1 : 0
   return icons[index]
 }
 
@@ -46,12 +53,14 @@ function parseActiveApSignal(raw) {
 // login page. Never execute or automatically open an untrusted Location header.
 var captivePortalUrl = "http://ping.omacom.io/nm-check.txt"
 
-function connectivityState(kind, connectivity, states, checksEnabled) {
+function connectivityState(kind, connectivity, states, checksEnabled, limitedSettled) {
   if (kind === "disconnected") return "none"
   // Ignore stale cached results when the operator has disabled probing.
   if (!checksEnabled) return "unknown"
   if (connectivity === states.Portal) return "portal"
-  if (connectivity === states.Limited) return "limited"
+  // NetworkManager reports Limited for every fresh link until its first probe
+  // answers, so it is only an outage once it has held.
+  if (connectivity === states.Limited) return limitedSettled ? "limited" : "unknown"
   if (connectivity === states.Full) return "full"
   if (connectivity === states.None) return "none"
   return "unknown"
@@ -76,45 +85,38 @@ function mobileIconFor(strength, usable) {
   return icons[index]
 }
 
-// Quickshell.Networking only models Wi-Fi and wired devices, so the first
-// mobile broadband modem is read from nmcli (state, profile) and mmcli
-// (operator, signal, access technology) instead. Prints nothing when there
-// is no modem. Everything describes that one device: its active profile, or
-// else the first saved profile that is unbound or bound to one of its ports
-// (NetworkManager may name the modem by its AT port while a profile names
-// the MBIM one), and the ModemManager object NetworkManager reports for it.
-// Runs in the C locale because nmcli translates words like "disabled", and
-// without nmcli's escaping so names with colons display as typed.
-var mobileStatusScript =
-  "export LC_ALL=C;" +
-  " dev=$(nmcli -t -f DEVICE,TYPE dev 2>/dev/null | awk -F: '$2 == \"gsm\" || $2 == \"cdma\" { print $1; exit }');" +
-  " [[ -n $dev ]] || exit 0;" +
-  " printf 'device\\t%s\\n' \"$dev\";" +
-  " show=$(nmcli -e no -t -f GENERAL.STATE,GENERAL.CONNECTION,GENERAL.CON-UUID,GENERAL.IP-IFACE,GENERAL.UDI dev show \"$dev\" 2>/dev/null);" +
-  " field() { printf '%s\\n' \"$show\" | sed -n \"s/^GENERAL\\.$1://p\"; };" +
-  " printf 'state\\t%s\\nconnection\\t%s\\niface\\t%s\\n' \"$(field STATE)\" \"$(field CONNECTION)\" \"$(field IP-IFACE)\";" +
-  " printf 'radio\\t%s\\n' \"$(nmcli -t radio wwan 2>/dev/null)\";" +
-  " modem=$(field UDI); mm=;" +
-  " case $modem in /org/freedesktop/ModemManager1/Modem/*) mm=$(mmcli -m \"$modem\" -K 2>/dev/null) ;; esac;" +
-  " ports=\" $dev $(field IP-IFACE) $(printf '%s\\n' \"$mm\" | awk -F' *: ' '$1 ~ /^modem\\.generic\\.ports\\.value/ { split($2, p, \" \"); printf \"%s \", p[1] }')\";" +
-  " uuid=$(field CON-UUID);" +
-  " if [[ -z $uuid ]]; then" +
-  "   for u in $(nmcli -g UUID,TYPE con show 2>/dev/null | awk -F: '$2 == \"gsm\" || $2 == \"cdma\" { print $1 }'); do" +
-  "     bound=$(nmcli -e no -g connection.interface-name con show uuid \"$u\" 2>/dev/null);" +
-  "     if [[ -z $bound ]]; then uuid=$u; break; fi;" +
-  "     case $ports in *\" $bound \"*) uuid=$u; break ;; esac;" +
-  "   done;" +
-  " fi;" +
-  " if [[ -n $uuid ]]; then printf 'profile_uuid\\t%s\\n' \"$uuid\";" +
-  "   printf 'profile\\t%s\\n' \"$(nmcli -e no -g connection.id con show uuid \"$uuid\" 2>/dev/null)\"; fi;" +
-  " printf '%s\\n' \"$mm\" | awk -F' *: ' '" +
-  "   $1 == \"modem.3gpp.operator-name\" { print \"operator\\t\" $2 }" +
-  "   $1 == \"modem.generic.signal-quality.value\" { print \"signal\\t\" $2 }" +
-  "   $1 == \"modem.generic.access-technologies.value[1]\" { print \"tech\\t\" $2 }" +
-  "   $1 == \"modem.generic.state\" { print \"modem_state\\t\" $2 }'"
+function sanitizeText(value, maxLen) {
+  var cap = typeof maxLen === "number" && maxLen > 0 ? maxLen : 256
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, "")
+    .trim()
+    .slice(0, cap)
+}
 
+// Neutralizes Qt AutoText rich-text markup (<img ...>, <a ...>, HTML entities)
+// before passing dynamic strings into any host component whose internal Text
+// format the plugin cannot force to PlainText.
+function neutralizeMarkup(value, maxLen) {
+  var text = sanitizeText(value, maxLen)
+  return text.replace(/</g, "<\u200B").replace(/&/g, "&\u200B")
+}
+
+// The first value of each field wins, so nothing printed later can replace
+// the device the row acts on. Prototype-polluting keys and overlong input are
+// ignored.
 function parseMobileStatus(raw) {
-  var next = parseKeyValue(raw)
+  var next = {}
+  var lines = String(raw || "").slice(0, 16384).split("\n")
+  var limit = Math.min(lines.length, 256)
+  for (var i = 0; i < limit; i++) {
+    var idx = lines[i].indexOf("\t")
+    if (idx <= 0) continue
+    var key = lines[i].substring(0, idx)
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue
+    if (!Object.prototype.hasOwnProperty.call(next, key)) {
+      next[key] = sanitizeText(lines[i].substring(idx + 1), 256)
+    }
+  }
   if (!next.device) return { available: false }
 
   var code = parseInt(next.state, 10)
@@ -124,7 +126,7 @@ function parseMobileStatus(raw) {
   else if (code === 30) state = "disconnected"
 
   var cleaned = function(value) {
-    var v = String(value || "").trim()
+    var v = sanitizeText(value, 256)
     return v === "--" ? "" : v
   }
   var signal = parseInt(next.signal, 10)
@@ -135,7 +137,7 @@ function parseMobileStatus(raw) {
     state: state,
     connection: cleaned(next.connection),
     iface: cleaned(next.iface),
-    radioEnabled: next.radio !== "disabled",
+    radioEnabled: next.radio === "enabled",
     profileUuid: cleaned(next.profile_uuid),
     profile: cleaned(next.profile),
     operator: cleaned(next.operator),
@@ -147,9 +149,12 @@ function parseMobileStatus(raw) {
 
 // One line of `gdbus monitor` on ModemManager. Only changes to what the
 // modem row shows count; bearer traffic counters change every few seconds
-// while connected and would otherwise re-probe constantly.
+// while connected and would otherwise re-probe constantly. A modem being
+// added or removed, and ModemManager starting or stopping, count too.
 function isMobileStatusEvent(line) {
   var text = String(line || "")
+  if (/ObjectManager\.Interfaces(Added|Removed) \(objectpath '\/org\/freedesktop\/ModemManager1\/Modem\//.test(text)) return true
+  if (/^The name org\.freedesktop\.ModemManager1 (is owned by|does not have an owner)/.test(text)) return true
   if (text.indexOf("org.freedesktop.ModemManager1.Modem.StateChanged") !== -1) return true
   if (text.indexOf("PropertiesChanged ('org.freedesktop.ModemManager1.Modem") === -1) return false
   return /'(State|SignalQuality|AccessTechnologies|OperatorName)'/.test(text)
@@ -170,6 +175,15 @@ function mobileTitle(status, tr) {
   var t = typeof tr === "function" ? tr : function(key, english) { return english }
   var s = status || {}
   return s.connection || s.profile || s.operator || t("network.mobileBroadband", "Mobile broadband")
+}
+
+// True when the probed modem is the one carrying `iface` (the active route's
+// WWAN interface), so a second modem's route isn't labeled with the first
+// modem's profile or access technology.
+function mobileMatchesInterface(status, iface) {
+  var s = status || {}
+  var active = String(iface || "").trim()
+  return !!(s.available && s.state === "connected" && active !== "" && s.iface === active)
 }
 
 // Second line of the modem row: "LTE · 54%" plus the connection state.
@@ -291,15 +305,18 @@ function decodeIwSsid(value) {
 
 function parseKeyValue(raw) {
   var next = {}
-  var lines = String(raw || "").split("\n")
-  for (var i = 0; i < lines.length; i++) {
+  var lines = String(raw || "").slice(0, 16384).split("\n")
+  var limit = Math.min(lines.length, 256)
+  for (var i = 0; i < limit; i++) {
     var line = lines[i]
     if (!line) continue
     var idx = line.indexOf("\t")
-    if (idx === -1) continue
+    if (idx <= 0) continue
     var key = line.substring(0, idx)
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue
+    if (Object.prototype.hasOwnProperty.call(next, key)) continue
     var value = line.substring(idx + 1)
-    next[key] = key === "ssid" ? decodeIwSsid(value) : value.trim()
+    next[key] = key === "ssid" ? sanitizeText(decodeIwSsid(value), 256) : sanitizeText(value, 256)
   }
   return next
 }
@@ -452,27 +469,133 @@ function formatPingLatency(ms, hasSamples, tr, fmt) {
   return f(value, value > 0 && value < 10 ? 1 : 0) + " ms"
 }
 
+var MAX_PRIORITY_SCAN = 4096
+var MAX_UNKNOWN_SCAN = 256
+var MAX_WIFI_ROWS = 64
+
 function wifiRow(network) {
   if (!network) return null
-  // Primitives only: rows become list-model data, so a WifiNetwork here puts a
-  // live QObject wrapper in every delegate's var property. NetworkManager churn
-  // (scans, AP removals) can destroy the object while a delegate is still
-  // incubating, which segfaults quickshell in wrap_slowPath on the dangling
-  // wrapper. Callers that need the object resolve it via networkForSsid().
+  var rawName = String(network.name || "")
+  // Keep `ssid` as the exact immutable NetworkManager identifier for action
+  // lookup, separate from `displayName` (control-char stripped & length-capped
+  // for UI display), so similar names like " Cafe" and "Cafe" can never collide.
   return {
     connected: !!network.connected,
     known: !!network.known,
-    ssid: network.name || "",
+    ssid: rawName,
+    displayName: sanitizeText(rawName, 128),
     signal: Math.round((network.signalStrength || 0) * 100),
     security: network.security
   }
 }
 
-function sortWifiRows(rows) {
+// Selects at most MAX_WIFI_ROWS entries from a potentially huge nearby-AP list.
+// Connected and saved/known networks are prioritized across up to
+// MAX_PRIORITY_SCAN entries (zero allocation for skipped unknown APs past
+// MAX_UNKNOWN_SCAN), so AP flooding cannot hide saved/connected networks.
+function selectBoundedWifiRows(networks, held) {
+  var list = networks || []
+  var priorityCap = Math.min(list.length, MAX_PRIORITY_SCAN)
+  var priority = []
+  var others = []
+  var minOtherIdx = -1
+  var minOtherSig = 101
+
+  for (var i = 0; i < priorityCap; i++) {
+    var n = list[i]
+    if (!n) continue
+    if (n.connected || n.known) {
+      if (priority.length < MAX_WIFI_ROWS) priority.push(wifiRow(n))
+    } else if (i < MAX_UNKNOWN_SCAN) {
+      var sig = Math.round((n.signalStrength || 0) * 100)
+      if (others.length < MAX_WIFI_ROWS) {
+        others.push(wifiRow(n))
+        if (sig < minOtherSig) {
+          minOtherSig = sig
+          minOtherIdx = others.length - 1
+        }
+      } else if (sig > minOtherSig && minOtherIdx >= 0) {
+        others[minOtherIdx] = wifiRow(n)
+        minOtherSig = 101
+        minOtherIdx = 0
+        for (var j = 0; j < others.length; j++) {
+          if (others[j].signal < minOtherSig) {
+            minOtherSig = others[j].signal
+            minOtherIdx = j
+          }
+        }
+      }
+    }
+  }
+
+  var remaining = Math.max(0, MAX_WIFI_ROWS - priority.length)
+  var combined = priority.concat(remaining > 0 ? others.slice(0, remaining) : [])
+  return sortWifiRows(combined, held).slice(0, MAX_WIFI_ROWS)
+}
+
+function wifiRowsEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (var i = 0; i < a.length; i++) {
+    var x = a[i]
+    var y = b[i]
+    if (!x || !y) return false
+    if (x.ssid !== y.ssid || x.displayName !== y.displayName
+        || x.connected !== y.connected || x.known !== y.known
+        || x.signal !== y.signal || x.security !== y.security) return false
+  }
+  return true
+}
+
+// Bounded comparable summary of listed network states (connected/saved across
+// up to MAX_PRIORITY_SCAN entries, unknown APs capped at MAX_UNKNOWN_SCAN).
+function wifiStateKey(networks) {
+  var list = networks || []
+  var priorityCap = Math.min(list.length, MAX_PRIORITY_SCAN)
+  var priority = []
+  var others = []
+  for (var i = 0; i < priorityCap; i++) {
+    var n = list[i]
+    if (!n) continue
+    if (n.connected || n.known) {
+      if (priority.length < MAX_WIFI_ROWS) {
+        priority.push([String(n.name || ""), !!n.connected, !!n.known, !!n.stateChanging, n.security].join("\u001f"))
+      }
+    } else if (i < MAX_UNKNOWN_SCAN && others.length < MAX_WIFI_ROWS) {
+      others.push([String(n.name || ""), !!n.connected, !!n.known, !!n.stateChanging, n.security].join("\u001f"))
+    }
+  }
+  var remaining = Math.max(0, MAX_WIFI_ROWS - priority.length)
+  var keys = priority.concat(remaining > 0 ? others.slice(0, remaining) : [])
+  return keys.sort().join("\u001e")
+}
+
+// `held` is the list on screen, passed while a passphrase is being typed: its
+// rows keep their place and their last signal reading, so a scan doesn't
+// reshuffle the list (or rebuild it over a signal wobble) under the prompt.
+// New networks slot in by signal after them; connected and known still lead,
+// so the section headers stay right.
+function sortWifiRows(rows, held) {
   var nets = Array.isArray(rows) ? rows.slice() : []
+  // No prototype, so an SSID like "hasOwnProperty" is just a key.
+  var place = Object.create(null)
+  var heldList = Array.isArray(held) ? held : []
+  for (var i = 0; i < heldList.length; i++) {
+    if (heldList[i]) place[heldList[i].ssid] = i
+  }
+  nets = nets.map(function(row) {
+    if (!(row.ssid in place)) return row
+    var copy = {}
+    for (var key in row) copy[key] = row[key]
+    copy.signal = heldList[place[row.ssid]].signal
+    return copy
+  })
   nets.sort(function(a, b) {
     if (a.connected !== b.connected) return a.connected ? -1 : 1
     if (a.known !== b.known) return a.known ? -1 : 1
+    var aHeld = a.ssid in place
+    var bHeld = b.ssid in place
+    if (aHeld !== bHeld) return aHeld ? -1 : 1
+    if (aHeld) return place[a.ssid] - place[b.ssid]
     return b.signal - a.signal
   })
   return nets
@@ -504,19 +627,6 @@ function canForgetNetwork(network) {
   return !!(network && network.known && !network.connected)
 }
 
-// The password arrives on stdin and reaches nmcli through the scriptable
-// `connection edit` editor -- argv is world-readable in /proc, so the secret
-// must never be an argument (printf is a bash builtin, so no process spawns
-// with it either).
-var enterpriseConnectScript =
-  "u=$(uuidgen); IFS= read -r pw;" +
-  " nmcli connection add type wifi con-name \"$1\" ssid \"$1\" connection.uuid \"$u\"" +
-  " wifi-sec.key-mgmt wpa-eap 802-1x.eap peap 802-1x.phase2-auth mschapv2" +
-  " 802-1x.identity \"$2\" 802-1x.auth-timeout 8 >/dev/null" +
-  " && printf 'set 802-1x.password %s\\nsave\\nquit\\n' \"$pw\" | nmcli connection edit uuid \"$u\" >/dev/null" +
-  " && nmcli connection up uuid \"$u\"" +
-  " || { nmcli connection delete uuid \"$u\" >/dev/null 2>&1; false; }"
-
 function networkFailureReason(reason, needsCredentials, reasons, tr) {
   var t = typeof tr === "function" ? tr : function(key, english) { return english }
   var r = reasons || {}
@@ -546,11 +656,13 @@ if (typeof module !== "undefined") {
     wifiIconFor: wifiIconFor,
     connectionIcon: connectionIcon,
     mobileIconFor: mobileIconFor,
-    mobileStatusScript: mobileStatusScript,
+    sanitizeText: sanitizeText,
+    neutralizeMarkup: neutralizeMarkup,
     parseMobileStatus: parseMobileStatus,
     isMobileStatusEvent: isMobileStatusEvent,
     mobileTechLabel: mobileTechLabel,
     mobileTitle: mobileTitle,
+    mobileMatchesInterface: mobileMatchesInterface,
     mobileDetail: mobileDetail,
     connectedSignalStrength: connectedSignalStrength,
     parseActiveApSignal: parseActiveApSignal,
@@ -573,12 +685,17 @@ if (typeof module !== "undefined") {
     formatBytes: formatBytes,
     formatRate: formatRate,
     formatPingLatency: formatPingLatency,
+    MAX_PRIORITY_SCAN: MAX_PRIORITY_SCAN,
+    MAX_UNKNOWN_SCAN: MAX_UNKNOWN_SCAN,
+    MAX_WIFI_ROWS: MAX_WIFI_ROWS,
     wifiRow: wifiRow,
+    selectBoundedWifiRows: selectBoundedWifiRows,
+    wifiRowsEqual: wifiRowsEqual,
+    wifiStateKey: wifiStateKey,
     sortWifiRows: sortWifiRows,
     wifiSectionTitle: wifiSectionTitle,
     requiresCredentials: requiresCredentials,
     canForgetNetwork: canForgetNetwork,
-    enterpriseConnectScript: enterpriseConnectScript,
     networkFailureReason: networkFailureReason,
     shouldRepromptPassphrase: shouldRepromptPassphrase
   }

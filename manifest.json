@@ -15,7 +15,19 @@
     "displayName": "Network Plus",
     "description": "This fork of the Omarchy Network plugin adds a Mobile Broadband section for laptops with a built-in cellular modem (WWAN): see the carrier, signal and state, and connect or disconnect from the bar. It is a stopgap until omacom/omarchy#15380 ships, and replaces the built-in network widget while enabled.",
     "category": "Network",
-    "allowMultiple": false
+    "allowMultiple": false,
+    "defaults": {
+      "enablePingProbes": false
+    },
+    "schema": [
+      {
+        "key": "enablePingProbes",
+        "type": "boolean",
+        "label": "Measure ping and packet loss",
+        "description": "When enabled, pings your local gateway and 1.1.1.1 every 1.5 seconds while the network panel is open",
+        "defaultValue": false
+      }
+    ]
   },
   "license": "MIT",
   "omarchy": {
