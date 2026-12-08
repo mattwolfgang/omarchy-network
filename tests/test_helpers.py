@@ -412,13 +412,267 @@ wait $!
                 proc.wait(timeout=3)
             assert_pid_dead(self, child_pid)
 
-    def test_band_set_rolls_back_only_when_profile_still_matches_write(self):
+    def _run_band_set_scenario(
+        self,
+        *,
+        initial_band: str = "",
+        target_band: str = "5",
+        fail_restore_modify: bool = False,
+        silent_restore_noop: bool = False,
+        fail_post_read: bool = False,
+        fail_verify_read: bool = False,
+        concurrent_band: str | None = None,
+        dev_show_mode: str = "disconnected",
+        fail_reup: bool = False,
+        fail_initial_modify: bool = False,
+    ) -> tuple[subprocess.CompletedProcess, dict[str, str], list[str], str]:
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             clean_bin = make_clean_bin(td_path)
             log = td_path / "nmcli.log"
             cur_band = td_path / "band"
-            cur_band.write_text("")
+            cur_band.write_text(initial_band)
+            reads = td_path / "reads"
+            reads.write_text("0")
+            modifies = td_path / "modifies"
+            modifies.write_text("0")
+
+            if dev_show_mode == "disconnected":
+                dev_show_snippet = "printf 'GENERAL.STATE:30 (disconnected)\\nGENERAL.CON-UUID:--\\n'"
+            elif dev_show_mode == "same_profile":
+                dev_show_snippet = "printf 'GENERAL.STATE:100 (activated)\\nGENERAL.CON-UUID:11111111-2222-3333-4444-555555555555\\n'"
+            elif dev_show_mode == "other_profile":
+                dev_show_snippet = "printf 'GENERAL.STATE:100 (activated)\\nGENERAL.CON-UUID:99999999-8888-7777-6666-555555555555\\n'"
+            elif dev_show_mode == "unavailable":
+                dev_show_snippet = "printf 'GENERAL.STATE:20 (unavailable)\\nGENERAL.CON-UUID:--\\n'"
+            elif dev_show_mode == "deactivating":
+                dev_show_snippet = "printf 'GENERAL.STATE:110 (deactivating)\\nGENERAL.CON-UUID:11111111-2222-3333-4444-555555555555\\n'"
+            elif dev_show_mode == "preparing":
+                dev_show_snippet = "printf 'GENERAL.STATE:40 (prepare)\\nGENERAL.CON-UUID:11111111-2222-3333-4444-555555555555\\n'"
+            elif dev_show_mode == "query_fail":
+                dev_show_snippet = "printf 'nmcli dev show failed\\n' >&2; exit 10"
+            elif dev_show_mode == "malformed":
+                dev_show_snippet = "printf 'GARBAGE\\n'"
+            else:
+                raise ValueError(dev_show_mode)
+
+            concurrent_snippet = (
+                f'printf "{concurrent_band}" > {cur_band}' if concurrent_band is not None else ":"
+            )
+
+            make_stub(
+                clean_bin,
+                "nmcli",
+                f"""
+printf "%s\\n" "$*" >> {log}
+case "$*" in
+  *"DEVICE,TYPE,STATE dev")
+    printf 'wlan0:wifi:connected\\n'
+    ;;
+  *"GENERAL.STATE,GENERAL.CON-UUID dev show wlan0")
+    {dev_show_snippet}
+    ;;
+  *"GENERAL.CON-UUID dev show wlan0")
+    printf '11111111-2222-3333-4444-555555555555\\n'
+    ;;
+  *"802-11-wireless.band con show uuid 11111111-2222-3333-4444-555555555555")
+    n=$(cat {reads})
+    n=$((n + 1))
+    printf "%s" "$n" > {reads}
+    if [ "$n" -eq 2 ] && [ "{int(fail_post_read)}" -eq 1 ]; then
+      printf 'post read failed\\n' >&2
+      exit 10
+    fi
+    if [ "$n" -eq 3 ] && [ "{int(fail_verify_read)}" -eq 1 ]; then
+      printf 'verify read failed\\n' >&2
+      exit 10
+    fi
+    cat {cur_band}
+    ;;
+  *"connection modify uuid 11111111-2222-3333-4444-555555555555 802-11-wireless.band"*)
+    m=$(cat {modifies})
+    m=$((m + 1))
+    printf "%s" "$m" > {modifies}
+    if [ "$m" -eq 1 ] && [ "{int(fail_initial_modify)}" -eq 1 ]; then
+      printf 'initial modify failed\\n' >&2
+      exit 10
+    fi
+    if [ "$m" -eq 2 ] && [ "{int(fail_restore_modify)}" -eq 1 ]; then
+      printf 'restore modify failed\\n' >&2
+      exit 10
+    fi
+    if [ "$m" -eq 2 ] && [ "{int(silent_restore_noop)}" -eq 1 ]; then
+      exit 0
+    fi
+    printf "%s" "$6" > {cur_band}
+    ;;
+  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)
+    if [ "$(cat {cur_band})" = "a" ]; then
+      {concurrent_snippet}
+      printf 'activation failed on 5 GHz\\n' >&2
+      exit 10
+    fi
+    if [ "{int(fail_reup)}" -eq 1 ]; then
+      printf 'reconnect failed\\n' >&2
+      exit 10
+    fi
+    ;;
+esac
+""",
+            )
+            env = os.environ.copy()
+            env["PATH"] = str(clean_bin)
+
+            res = subprocess.run(
+                [sys.executable, "-I", str(HELPER_SCRIPT), "band-set"],
+                input=json.dumps({"band": target_band}) + "\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            kv = dict(line.split("\t", 1) for line in res.stdout.splitlines() if "\t" in line)
+            calls = log.read_text().splitlines() if log.exists() else []
+            return res, kv, calls, cur_band.read_text()
+
+    def test_band_set_rolls_back_and_reconnects_when_confirmed_disconnected_or_same_profile(self):
+        for mode in ("disconnected", "same_profile"):
+            res, kv, calls, final_band = self._run_band_set_scenario(dev_show_mode=mode)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(final_band, "")
+            self.assertEqual(kv.get("status"), "failed")
+            self.assertEqual(kv.get("rollback"), "restored")
+            self.assertEqual(kv.get("reconnect"), "ok")
+            up_calls = [c for c in calls if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+            self.assertEqual(len(up_calls), 2, f"expected initial up + rollback up for mode={mode}")
+
+    def test_band_set_does_not_reconnect_when_restore_fails_or_cannot_be_confirmed(self):
+        # Restore modify returns non-zero -> must NOT reconnect and must report restore_failed.
+        res, kv, calls, final_band = self._run_band_set_scenario(fail_restore_modify=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(final_band, "a")
+        self.assertEqual(kv.get("rollback"), "restore_failed")
+        self.assertEqual(kv.get("reconnect"), "skipped_restore_failed")
+        self.assertIn("could not restore previous band", res.stderr)
+        up_calls = [c for c in calls if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls), 1, "must not reconnect when restore modify failed")
+
+        # Restore modify exits 0 without actually reverting -> verification read catches it and skips reconnect.
+        res2, kv2, calls2, final_band2 = self._run_band_set_scenario(silent_restore_noop=True)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(final_band2, "a")
+        self.assertEqual(kv2.get("rollback"), "restore_failed")
+        self.assertEqual(kv2.get("reconnect"), "skipped_restore_unconfirmed")
+        self.assertIn("could not confirm previous band was restored", res2.stderr)
+        up_calls2 = [c for c in calls2 if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls2), 1, "must not reconnect when restore was not confirmed")
+
+        # Verification read fails -> must NOT reconnect and must report restore_failed.
+        res3, kv3, calls3, _ = self._run_band_set_scenario(fail_verify_read=True)
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertEqual(kv3.get("rollback"), "restore_failed")
+        self.assertEqual(kv3.get("reconnect"), "skipped_restore_unconfirmed")
+        up_calls3 = [c for c in calls3 if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls3), 1)
+
+        # Post-failure inspection read fails -> must report unverified and skip modify/reconnect.
+        res4, kv4, calls4, final_band4 = self._run_band_set_scenario(fail_post_read=True)
+        self.assertNotEqual(res4.returncode, 0)
+        self.assertEqual(final_band4, "a")
+        self.assertEqual(kv4.get("rollback"), "unverified")
+        self.assertIn("band rollback unverified", res4.stderr)
+        up_calls4 = [c for c in calls4 if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls4), 1)
+
+    def test_band_set_does_not_reconnect_on_failed_device_query_or_other_profile_or_unavailable(self):
+        for mode, expected_reconnect in (
+            ("query_fail", "skipped_query_failed"),
+            ("malformed", "skipped_query_failed"),
+            ("other_profile", "skipped_other_profile"),
+            ("unavailable", "skipped_device_unavailable"),
+            ("deactivating", "skipped_device_busy"),
+            ("preparing", "skipped_device_busy"),
+        ):
+            res, kv, calls, final_band = self._run_band_set_scenario(dev_show_mode=mode)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(final_band, "", f"prior band should still be restored for mode={mode}")
+            self.assertEqual(kv.get("rollback"), "restored")
+            self.assertEqual(kv.get("reconnect"), expected_reconnect)
+            up_calls = [c for c in calls if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+            self.assertEqual(len(up_calls), 1, f"must not reconnect for mode={mode}")
+
+    def test_band_set_skips_clobbering_concurrent_change_and_reports_reconnect_failure_and_unchanged(self):
+        # Concurrent edit changed band to "bg" while activation failed -> do not overwrite or reconnect.
+        res, kv, calls, final_band = self._run_band_set_scenario(concurrent_band="bg")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(final_band, "bg")
+        self.assertEqual(kv.get("rollback"), "concurrent_change")
+        up_calls = [c for c in calls if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls), 1)
+
+        # Reconnect after confirmed restore fails -> reports rollback=restored, reconnect=failed.
+        res2, kv2, calls2, final_band2 = self._run_band_set_scenario(fail_reup=True)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(final_band2, "")
+        self.assertEqual(kv2.get("rollback"), "restored")
+        self.assertEqual(kv2.get("reconnect"), "failed")
+        self.assertIn("reconnecting failed", res2.stderr)
+        up_calls2 = [c for c in calls2 if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls2), 2)
+
+        # Initial modify fails without changing profile -> reports rollback=unchanged, no up calls.
+        res3, kv3, calls3, final_band3 = self._run_band_set_scenario(fail_initial_modify=True)
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertEqual(final_band3, "")
+        self.assertEqual(kv3.get("rollback"), "unchanged")
+        self.assertEqual(kv3.get("reconnect"), "not_needed")
+        up_calls3 = [c for c in calls3 if "connection up uuid 11111111-2222-3333-4444-555555555555" in c]
+        self.assertEqual(len(up_calls3), 0)
+
+    def test_dns_read_returns_keyed_fields_and_rejects_missing_dns_helper(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            clean_bin = make_clean_bin(td_path)
+            make_stub(clean_bin, "omarchy-region", "printf 'cn\\n'")
+            env = os.environ.copy()
+            env["PATH"] = str(clean_bin)
+
+            # Without omarchy-dns, dns-read must fail rather than emit region as provider.
+            missing = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "dns-read"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(missing.returncode, 127)
+            self.assertEqual(missing.stdout, "")
+
+            make_stub(clean_bin, "omarchy-dns", "printf 'Cloudflare\\n'")
+            make_stub(clean_bin, "omarchy-region", "printf 'partial'; exit 1")
+            ok_no_reg = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "dns-read"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(ok_no_reg.returncode, 0)
+            kv = dict(line.split("\t", 1) for line in ok_no_reg.stdout.splitlines() if "\t" in line)
+            self.assertEqual(kv, {"provider": "Cloudflare"})
+
+            make_stub(clean_bin, "omarchy-region", "printf 'cn\\n'")
+            ok_both = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "dns-read"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(ok_both.returncode, 0)
+            kv2 = dict(line.split("\t", 1) for line in ok_both.stdout.splitlines() if "\t" in line)
+            self.assertEqual(kv2, {"provider": "Cloudflare", "region": "cn"})
+
+            # Invalid provider fails; invalid region is ignored without corrupting state.
+            make_stub(clean_bin, "omarchy-dns", "printf 'UnexpectedProvider\\n'")
+            bad_prov = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "dns-read"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertNotEqual(bad_prov.returncode, 0)
+
+            make_stub(clean_bin, "omarchy-dns", "printf 'Custom\\n'")
+            make_stub(clean_bin, "omarchy-region", "printf 'mars\\n'")
+            bad_reg = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "dns-read"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(bad_reg.returncode, 0)
+            kv3 = dict(line.split("\t", 1) for line in bad_reg.stdout.splitlines() if "\t" in line)
+            self.assertEqual(kv3, {"provider": "Custom"})
+
+    def test_band_read_emits_identity_and_band_set_rejects_mismatched_profile_uuid(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            clean_bin = make_clean_bin(td_path)
+            log = td_path / "nmcli.log"
+            make_stub(clean_bin, "omarchy-network-band", "printf 'band\\t5\\navailable\\t2.4 5\\nselected\\tauto\\n'")
             make_stub(
                 clean_bin,
                 "nmcli",
@@ -431,30 +685,74 @@ case "$*" in
   *"GENERAL.CON-UUID dev show wlan0")
     printf '11111111-2222-3333-4444-555555555555\\n'
     ;;
-  *"802-11-wireless.band con show uuid 11111111-2222-3333-4444-555555555555")
-    cat {cur_band}
-    ;;
-  *"connection modify uuid 11111111-2222-3333-4444-555555555555 802-11-wireless.band"*)
-    printf "%s" "$6" > {cur_band}
-    ;;
-  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)
-    if [ "$(cat {cur_band})" = "a" ]; then
-      exit 10
-    fi
-    ;;
 esac
 """,
             )
             env = os.environ.copy()
             env["PATH"] = str(clean_bin)
 
-            res = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "band-set"], input=b'{"band":"5"}\n', capture_output=True, env=env, timeout=10)
-            self.assertNotEqual(res.returncode, 0)
-            # Reverted back to "" ("auto") after failed reassociation on "a".
-            self.assertEqual(cur_band.read_text(), "")
-            calls = log.read_text().splitlines()
-            self.assertTrue(any("802-11-wireless.band a" in c for c in calls))
-            self.assertTrue(any("802-11-wireless.band " in c and not c.endswith("a") for c in calls))
+            r = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "band-read"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(r.returncode, 0)
+            kv = dict(line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)
+            self.assertEqual(kv.get("iface"), "wlan0")
+            self.assertEqual(kv.get("profile_uuid"), "11111111-2222-3333-4444-555555555555")
+
+            # Mismatched profileUuid must abort before calling connection modify.
+            stale = subprocess.run(
+                [sys.executable, "-I", str(HELPER_SCRIPT), "band-set"],
+                input=json.dumps({"band": "5", "iface": "wlan0", "profileUuid": "99999999-8888-7777-6666-555555555555"}) + "\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertNotEqual(stale.returncode, 0)
+            stale_kv = dict(line.split("\t", 1) for line in stale.stdout.splitlines() if "\t" in line)
+            self.assertEqual(stale_kv.get("rollback"), "not_needed")
+            self.assertNotIn("connection modify", log.read_text())
+
+    def test_mobile_probe_prefers_device_bound_profile_over_unbound_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            bindir = pathlib.Path(td)
+            make_stub(
+                bindir,
+                "nmcli",
+                """
+case "$*" in
+  *"DEVICE,TYPE dev")
+    printf 'cdc-wdm0:gsm\\n'
+    ;;
+  *"GENERAL.STATE,GENERAL.CON-UUID,GENERAL.IP-IFACE,GENERAL.UDI dev show cdc-wdm0")
+    printf 'GENERAL.STATE:30 (disconnected)\\nGENERAL.CON-UUID:\\nGENERAL.IP-IFACE:wwan0\\nGENERAL.UDI:\\n'
+    ;;
+  *"GENERAL.CONNECTION dev show cdc-wdm0")
+    printf '\\n'
+    ;;
+  *"radio wwan")
+    printf 'enabled\\n'
+    ;;
+  *"UUID,TYPE con show")
+    printf 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:gsm\\nbbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:gsm\\n'
+    ;;
+  *"connection.interface-name con show uuid aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    printf '\\n'
+    ;;
+  *"connection.interface-name con show uuid bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+    printf 'cdc-wdm0\\n'
+    ;;
+  *"connection.id con show uuid bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+    printf 'BoundCarrier\\342\\200\\256\\n'
+    ;;
+esac
+""",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{bindir}:{env['PATH']}"
+            res = subprocess.run([sys.executable, "-I", str(HELPER_SCRIPT), "mobile-probe"], capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(res.returncode, 0)
+            kv = dict(line.split("\t", 1) for line in res.stdout.splitlines() if "\t" in line)
+            self.assertEqual(kv["profile_uuid"], "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+            self.assertEqual(kv["profile"], "BoundCarrier")
 
     def test_stderr_sanitizes_ansi_osc52_and_bidi_controls(self):
         with tempfile.TemporaryDirectory() as td:

@@ -48,10 +48,12 @@ MODEM_DEV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$")
 MODEM_UDI_RE = re.compile(r"^/org/freedesktop/ModemManager1/Modem/[A-Za-z0-9_]+$")
 
 ALLOWED_DNS = frozenset({"DHCP", "Cloudflare", "Google", "AliDNS"})
+ALLOWED_DNS_READ = ALLOWED_DNS | frozenset({"Custom"})
+ALLOWED_REGIONS = frozenset({"global", "cn"})
 ALLOWED_BANDS = frozenset({"auto", "2.4", "5", "6"})
 ALLOWED_TOGGLE = frozenset({"on", "off"})
 
-CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+")
 MONITOR_OBJ_RE = re.compile(
     r"ObjectManager\.Interfaces(?:Added|Removed) \(objectpath '/org/freedesktop/ModemManager1/Modem/"
 )
@@ -171,21 +173,21 @@ def run_bounded(
     stdin_bytes: bytes | None = None,
     env: dict[str, str] | None = None,
     graceful_term: bool = False,
+    term_grace_s: float = 10.0,
 ) -> tuple[int, bytes, bytes]:
     """Run argv under `timeout` in its own session with capped IO.
 
     When `graceful_term` is True, cancellation/timeout sends SIGTERM first and
-    allows up to 3 seconds for the child's rollback handler before escalating
-    to SIGKILL.
+    allows up to `term_grace_s` seconds for the child's rollback handler before
+    escalating to SIGKILL.
     """
     rem = deadline - time.monotonic()
     if rem <= 0:
         return (124, b"", b"timeout")
     hard_sec = max(1, int(math.ceil(rem)) + 1)
+    grace_sec = max(1, int(math.ceil(term_grace_s)))
     if graceful_term:
-        # Allow up to 10 s for delegated Omarchy helpers (e.g. omarchy-network-wifi
-        # runs up to two 3 s rollback calls on SIGTERM) before escalating to SIGKILL.
-        cmd = ["timeout", "--signal=TERM", "--kill-after=10", str(hard_sec), *argv]
+        cmd = ["timeout", "--signal=TERM", f"--kill-after={grace_sec}", str(hard_sec), *argv]
     else:
         cmd = ["timeout", "--signal=KILL", str(hard_sec), *argv]
     try:
@@ -259,7 +261,7 @@ def run_bounded(
             except OSError:
                 pass
             try:
-                proc.wait(timeout=10.0)
+                proc.wait(timeout=term_grace_s)
             except subprocess.TimeoutExpired:
                 pass
         try:
@@ -431,6 +433,7 @@ def cmd_mobile_probe() -> int:
         if c_code != 0:
             return 1
         checked = 0
+        unbound_uuid = ""
         for line in c_out.decode("utf-8", "replace").splitlines():
             parts = line.rsplit(":", 1)
             if len(parts) != 2 or parts[1] not in ("gsm", "cdma"):
@@ -447,11 +450,17 @@ def cmd_mobile_probe() -> int:
                 env=env,
             )
             if b_code != 0:
-                return 1
+                if time.monotonic() >= deadline:
+                    break
+                continue
             bound = clean_value(b_out.decode("utf-8", "replace"))
-            if not bound or bound in ports:
+            if bound and bound in ports:
                 uuid = cand
                 break
+            if not bound and not unbound_uuid:
+                unbound_uuid = cand
+        if not uuid:
+            uuid = unbound_uuid
 
     profile_name = ""
     if uuid:
@@ -554,9 +563,10 @@ def _set_pdeathsig(parent_pid: int):
     def _preexec():
         try:
             libc = ctypes.CDLL("libc.so.6", use_errno=True)
-            libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+            if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+                os._exit(1)
         except OSError:
-            pass
+            os._exit(1)
         if os.getppid() != parent_pid:
             os._exit(1)
 
@@ -863,20 +873,24 @@ def cmd_ap_signal() -> int:
 
 
 def cmd_dns_read() -> int:
+    if not shutil.which("omarchy-dns"):
+        return 127
     deadline = time.monotonic() + 4.0
     env = c_env()
-    out_lines: list[str] = []
-    if shutil.which("omarchy-dns"):
-        code, dns_out, _ = run_bounded(["omarchy-dns"], deadline, max_stdout=8192, env=env)
-        if code != 0:
-            return code
-        out_lines.append(dns_out.decode("utf-8", "replace"))
+    code, dns_out, _ = run_bounded(["omarchy-dns"], deadline, max_stdout=8192, env=env)
+    if code != 0:
+        return code
+    provider = clean_value(dns_out.decode("utf-8", "replace").splitlines()[0] if dns_out else "", 64)
+    if provider not in ALLOWED_DNS_READ:
+        return 1
+    pairs: list[tuple[str, str]] = [("provider", provider)]
     if shutil.which("omarchy-region"):
-        _, reg_out, _ = run_bounded(["omarchy-region"], deadline, max_stdout=8192, env=env)
-        out_lines.append(reg_out.decode("utf-8", "replace"))
-    sys.stdout.write("".join(out_lines)[:MAX_OUTPUT_BYTES])
-    sys.stdout.flush()
-    return 0
+        reg_code, reg_out, _ = run_bounded(["omarchy-region"], deadline, max_stdout=8192, env=env)
+        if reg_code == 0 and reg_out:
+            region = clean_value(reg_out.decode("utf-8", "replace").splitlines()[0], 32)
+            if region in ALLOWED_REGIONS:
+                pairs.append(("region", region))
+    return emit_kv(pairs)
 
 
 def cmd_dns_set() -> int:
@@ -897,16 +911,279 @@ def cmd_dns_set() -> int:
     return code
 
 
+def _find_connected_wifi_device(deadline: float, env: dict[str, str], requested_iface: str = "") -> tuple[int, str]:
+    d_code, d_out, _ = run_bounded(
+        ["nmcli", "-e", "no", "-t", "-f", "DEVICE,TYPE,STATE", "dev"],
+        min(deadline, time.monotonic() + 5.0),
+        env=env,
+    )
+    if d_code != 0:
+        return (d_code, "")
+    for line in d_out.decode("utf-8", "replace").splitlines():
+        parts = line.rsplit(":", 2)
+        if len(parts) == 3 and parts[1] == "wifi" and parts[2] == "connected":
+            cand = clean_value(parts[0], 64)
+            if valid_iface(cand) and (not requested_iface or cand == requested_iface):
+                return (0, cand)
+    return (0, "")
+
+
+def _active_wifi_identity(deadline: float, env: dict[str, str]) -> tuple[int, str, str]:
+    d_code, device = _find_connected_wifi_device(deadline, env)
+    if d_code != 0 or not device:
+        return (d_code, "", "")
+    u_code, u_out, _ = run_bounded(
+        ["nmcli", "-e", "no", "-g", "GENERAL.CON-UUID", "dev", "show", device],
+        min(deadline, time.monotonic() + 2.0),
+        env=env,
+    )
+    if u_code != 0:
+        return (u_code, "", "")
+    uuid = clean_value(u_out.decode("utf-8", "replace"), 64)
+    if not UUID_RE.match(uuid):
+        return (1, "", "")
+    return (0, device, uuid)
+
+
 def cmd_band_read() -> int:
     if not shutil.which("omarchy-network-band"):
         return 0
     deadline = time.monotonic() + 5.0
-    code, out, _ = run_bounded(["omarchy-network-band"], deadline, max_stdout=8192, env=c_env())
+    env = c_env()
+    has_nmcli = bool(shutil.which("nmcli"))
+    before_dev = ""
+    before_uuid = ""
+    if has_nmcli:
+        id_code, before_dev, before_uuid = _active_wifi_identity(deadline, env)
+        if id_code != 0:
+            return id_code
+
+    code, out, _ = run_bounded(["omarchy-network-band"], deadline, max_stdout=8192, env=env)
     if code != 0:
         return code
-    sys.stdout.buffer.write(out[:8192])
-    sys.stdout.buffer.flush()
+    text = out[:8192].decode("utf-8", "replace")
+    if not text.strip():
+        return 0
+
+    extra: list[str] = []
+    if has_nmcli:
+        id_code2, after_dev, after_uuid = _active_wifi_identity(deadline, env)
+        if id_code2 != 0 or not before_dev or not before_uuid or after_dev != before_dev or after_uuid != before_uuid:
+            return 1
+        extra.append(f"iface\t{after_dev}\n")
+        extra.append(f"profile_uuid\t{after_uuid}\n")
+    if extra and not text.endswith("\n"):
+        text += "\n"
+    sys.stdout.write((text + "".join(extra))[:MAX_OUTPUT_BYTES])
+    sys.stdout.flush()
     return 0
+
+
+NM_BAND_FOR = {"auto": "", "2.4": "bg", "5": "a", "6": "6GHz"}
+BAND_FROM_NM = {"": "auto", "bg": "2.4", "a": "5", "6GHz": "6"}
+
+
+def _parse_dev_state_uuid(raw: bytes) -> tuple[int | None, str | None]:
+    fields: dict[str, str] = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith("GENERAL.") and ":" in line:
+            k, v = line.split(":", 1)
+            short = k[len("GENERAL.") :]
+            if short not in fields:
+                fields[short] = clean_value(v, 64)
+    if "STATE" not in fields or "CON-UUID" not in fields:
+        return (None, None)
+    m = re.match(r"^(\d+)\b", fields["STATE"])
+    if not m:
+        return (None, None)
+    return (int(m.group(1)), fields["CON-UUID"])
+
+
+def _can_reconnect_after_restore(
+    state_num: int | None, active_uuid: str | None, profile_uuid: str
+) -> tuple[bool, str]:
+    if state_num is None or active_uuid is None:
+        return (False, "query_failed")
+    if active_uuid == profile_uuid:
+        if state_num == 100:
+            return (True, "same_profile")
+        if state_num in (10, 20):
+            return (False, "device_unavailable")
+        return (False, "device_busy")
+    if active_uuid in ("", "--"):
+        if state_num in (30, 120):
+            return (True, "disconnected")
+        if state_num in (10, 20):
+            return (False, "device_unavailable")
+        return (False, "device_busy")
+    return (False, "other_profile")
+
+
+def _rollback_band(
+    device: str,
+    profile_uuid: str,
+    previous: str,
+    nm_band: str,
+    requested_label: str,
+    previous_label: str,
+    attempted_up: bool,
+    env: dict[str, str],
+    total_deadline: float,
+) -> dict[str, str]:
+    rb_deadline = min(total_deadline, time.monotonic() + 18.0)
+    c_code, c_out, c_err = run_bounded(
+        ["nmcli", "-e", "no", "-g", "802-11-wireless.band", "con", "show", "uuid", profile_uuid],
+        min(rb_deadline, time.monotonic() + 4.0),
+        env=env,
+    )
+    if c_code != 0:
+        write_safe_stderr(
+            f"band rollback unverified: could not read profile band (exit {c_code}); profile may still be modified\n".encode(
+                "utf-8"
+            )
+        )
+        if c_err:
+            write_safe_stderr(c_err)
+        return {
+            "rollback": "unverified",
+            "reconnect": "skipped_unverified",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    current_band = clean_value(c_out.decode("utf-8", "replace"), 16)
+    if current_band == "--":
+        current_band = ""
+    if current_band == previous:
+        return {
+            "rollback": "unchanged",
+            "reconnect": "not_needed",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+    if current_band != nm_band:
+        write_safe_stderr(b"band rollback skipped: profile band was changed concurrently\n")
+        return {
+            "rollback": "concurrent_change",
+            "reconnect": "skipped_concurrent",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    r_code, _, r_err = run_bounded(
+        ["nmcli", "connection", "modify", "uuid", profile_uuid, "802-11-wireless.band", previous],
+        min(rb_deadline, time.monotonic() + 4.0),
+        env=env,
+    )
+    if r_code != 0:
+        write_safe_stderr(
+            f"band rollback failed: could not restore previous band (exit {r_code}); profile may still be modified\n".encode(
+                "utf-8"
+            )
+        )
+        if r_err:
+            write_safe_stderr(r_err)
+        return {
+            "rollback": "restore_failed",
+            "reconnect": "skipped_restore_failed",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    v_code, v_out, v_err = run_bounded(
+        ["nmcli", "-e", "no", "-g", "802-11-wireless.band", "con", "show", "uuid", profile_uuid],
+        min(rb_deadline, time.monotonic() + 3.0),
+        env=env,
+    )
+    verified_band = clean_value(v_out.decode("utf-8", "replace"), 16) if v_code == 0 else None
+    if verified_band == "--":
+        verified_band = ""
+    if v_code != 0 or verified_band != previous:
+        write_safe_stderr(
+            b"band rollback failed: could not confirm previous band was restored; profile may still be modified\n"
+        )
+        if v_err:
+            write_safe_stderr(v_err)
+        return {
+            "rollback": "restore_failed",
+            "reconnect": "skipped_restore_unconfirmed",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    dev_code, dev_out, dev_err = run_bounded(
+        [
+            "nmcli",
+            "-e",
+            "no",
+            "-t",
+            "-f",
+            "GENERAL.STATE,GENERAL.CON-UUID",
+            "dev",
+            "show",
+            device,
+        ],
+        min(rb_deadline, time.monotonic() + 3.0),
+        env=env,
+    )
+    if dev_code != 0:
+        write_safe_stderr(
+            f"previous band restored, but device state query failed (exit {dev_code}); skipped reconnect\n".encode(
+                "utf-8"
+            )
+        )
+        if dev_err:
+            write_safe_stderr(dev_err)
+        return {
+            "rollback": "restored",
+            "reconnect": "skipped_query_failed",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    state_num, active_uuid = _parse_dev_state_uuid(dev_out)
+    can_reup, reason = _can_reconnect_after_restore(state_num, active_uuid, profile_uuid)
+    if not can_reup:
+        write_safe_stderr(f"previous band restored; skipped reconnect ({reason})\n".encode("utf-8"))
+        return {
+            "rollback": "restored",
+            "reconnect": f"skipped_{reason}",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    if not attempted_up and reason == "same_profile" and state_num == 100:
+        return {
+            "rollback": "restored",
+            "reconnect": "not_needed",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    reup_code, _, reup_err = run_bounded(
+        ["nmcli", "--wait", "10", "connection", "up", "uuid", profile_uuid, "ifname", device],
+        rb_deadline,
+        env=env,
+    )
+    if reup_code != 0:
+        write_safe_stderr(
+            f"previous band restored, but reconnecting failed (exit {reup_code})\n".encode("utf-8")
+        )
+        if reup_err:
+            write_safe_stderr(reup_err)
+        return {
+            "rollback": "restored",
+            "reconnect": "failed",
+            "requested": requested_label,
+            "previous": previous_label,
+        }
+
+    return {
+        "rollback": "restored",
+        "reconnect": "ok",
+        "requested": requested_label,
+        "previous": previous_label,
+    }
 
 
 def cmd_band_set() -> int:
@@ -917,102 +1194,113 @@ def cmd_band_set() -> int:
     band = str(payload.get("band") or "")
     if band not in ALLOWED_BANDS:
         return 2
+    requested_iface = str(payload.get("iface") or "")
+    if requested_iface and not valid_iface(requested_iface):
+        return 2
+    requested_uuid = str(payload.get("profileUuid") or "")
+    if requested_uuid and not UUID_RE.match(requested_uuid):
+        return 2
 
-    nm_band = {"auto": "", "2.4": "bg", "5": "a", "6": "6GHz"}[band]
+    nm_band = NM_BAND_FOR[band]
     env = c_env()
-    deadline = time.monotonic() + 45.0
+    # Reserve the full rollback + child-cleanup budget inside one shared wall-clock
+    # deadline (58 s total) so Panel.qml's 70 s watchdog never interrupts rollback.
+    total_deadline = time.monotonic() + 58.0
+    work_deadline = total_deadline - 22.0
 
-    # Find the active connected Wi-Fi device and its exact profile UUID.
-    d_code, d_out, _ = run_bounded(["nmcli", "-e", "no", "-t", "-f", "DEVICE,TYPE,STATE", "dev"], min(deadline, time.monotonic() + 5.0), env=env)
+    # Find the active connected Wi-Fi device (matching requested_iface if given) and its exact profile UUID.
+    d_code, device = _find_connected_wifi_device(work_deadline, env, requested_iface)
     if d_code != 0:
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
         return d_code
-    device = ""
-    for line in d_out.decode("utf-8", "replace").splitlines():
-        parts = line.rsplit(":", 2)
-        if len(parts) == 3 and parts[1] == "wifi" and parts[2] == "connected":
-            cand = clean_value(parts[0], 64)
-            if valid_iface(cand):
-                device = cand
-                break
     if not device:
         write_safe_stderr(b"no connected Wi-Fi device\n")
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
         return 1
 
     u_code, u_out, _ = run_bounded(
         ["nmcli", "-e", "no", "-g", "GENERAL.CON-UUID", "dev", "show", device],
-        min(deadline, time.monotonic() + 5.0),
+        min(work_deadline, time.monotonic() + 4.0),
         env=env,
     )
     if u_code != 0:
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
         return u_code
     profile_uuid = clean_value(u_out.decode("utf-8", "replace"), 64)
     if not UUID_RE.match(profile_uuid):
         write_safe_stderr(b"no active Wi-Fi profile UUID\n")
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
+        return 1
+    if requested_uuid and profile_uuid != requested_uuid:
+        write_safe_stderr(b"active Wi-Fi profile changed before band update\n")
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
         return 1
 
     p_code, p_out, _ = run_bounded(
         ["nmcli", "-e", "no", "-g", "802-11-wireless.band", "con", "show", "uuid", profile_uuid],
-        min(deadline, time.monotonic() + 5.0),
+        min(work_deadline, time.monotonic() + 4.0),
         env=env,
     )
     if p_code != 0:
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
         return p_code
     previous = clean_value(p_out.decode("utf-8", "replace"), 16)
+    if previous == "--":
+        previous = ""
+    if previous not in BAND_FROM_NM:
+        write_safe_stderr(b"unsupported current Wi-Fi band value\n")
+        emit_kv([("status", "failed"), ("rollback", "not_needed"), ("requested", band)])
+        return 1
+    prev_label = BAND_FROM_NM[previous]
     if previous == nm_band:
+        emit_kv([("status", "ok"), ("band", band)])
         return 0
 
     committed = False
     mutated = False
+    attempted_up = False
+    fail_code = 1
     try:
         mutated = True
         m_code, _, m_err = run_bounded(
             ["nmcli", "connection", "modify", "uuid", profile_uuid, "802-11-wireless.band", nm_band],
-            min(deadline, time.monotonic() + 5.0),
+            min(work_deadline, time.monotonic() + 4.0),
             env=env,
         )
         if m_code != 0:
             write_safe_stderr(m_err)
-            return m_code
-
-        up_code, _, up_err = run_bounded(
-            ["nmcli", "--wait", "25", "connection", "up", "uuid", profile_uuid, "ifname", device],
-            min(deadline, time.monotonic() + 28.0),
-            env=env,
-            graceful_term=True,
-        )
-        if up_code != 0:
-            write_safe_stderr(up_err)
-            return up_code
-        committed = True
-        return 0
+            fail_code = m_code
+        else:
+            attempted_up = True
+            up_code, _, up_err = run_bounded(
+                ["nmcli", "--wait", "22", "connection", "up", "uuid", profile_uuid, "ifname", device],
+                min(work_deadline, time.monotonic() + 24.0),
+                env=env,
+                graceful_term=True,
+                term_grace_s=3.0,
+            )
+            if up_code != 0:
+                write_safe_stderr(up_err)
+                fail_code = up_code
+            else:
+                committed = True
+                emit_kv([("status", "ok"), ("band", band)])
+                return 0
     finally:
         if mutated and not committed:
-            rb_deadline = time.monotonic() + 18.0
-            c_code, c_out, _ = run_bounded(
-                ["nmcli", "-e", "no", "-g", "802-11-wireless.band", "con", "show", "uuid", profile_uuid],
-                min(rb_deadline, time.monotonic() + 4.0),
-                env=env,
+            rb_result = _rollback_band(
+                device, profile_uuid, previous, nm_band, band, prev_label, attempted_up, env, total_deadline
             )
-            # Only roll back if the profile still holds our exact write, and only
-            # reconnect if the device has not already switched to another profile.
-            if c_code == 0 and clean_value(c_out.decode("utf-8", "replace"), 16) == nm_band:
-                run_bounded(
-                    ["nmcli", "connection", "modify", "uuid", profile_uuid, "802-11-wireless.band", previous],
-                    min(rb_deadline, time.monotonic() + 4.0),
-                    env=env,
-                )
-                dev_code, dev_out, _ = run_bounded(
-                    ["nmcli", "-e", "no", "-g", "GENERAL.CON-UUID", "dev", "show", device],
-                    min(rb_deadline, time.monotonic() + 3.0),
-                    env=env,
-                )
-                active_uuid = clean_value(dev_out.decode("utf-8", "replace"), 64) if dev_code == 0 else ""
-                if active_uuid in ("", "--", profile_uuid):
-                    run_bounded(
-                        ["nmcli", "--wait", "10", "connection", "up", "uuid", profile_uuid, "ifname", device],
-                        rb_deadline,
-                        env=env,
-                    )
+            emit_kv(
+                [
+                    ("status", "failed"),
+                    ("rollback", rb_result["rollback"]),
+                    ("reconnect", rb_result["reconnect"]),
+                    ("requested", rb_result["requested"]),
+                    ("previous", rb_result["previous"]),
+                ]
+            )
+    return fail_code
 
 
 def cmd_wifi_toggle() -> int:

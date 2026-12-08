@@ -114,3 +114,44 @@ test("selectBoundedWifiRows and wifiStateKey bound large AP scans while preservi
   assert.ok(key.includes("Cafe"))
   assert.ok(key.split("\u001e").length <= Model.MAX_WIFI_ROWS)
 })
+
+test("parseBandSetResult, isBandRestoreFailure, and bandFailureMessage report every rollback outcome clearly", () => {
+  const restoreFailed = Model.parseBandSetResult("status\tfailed\nrollback\trestore_failed\nreconnect\tskipped_restore_failed\nrequested\t5\nprevious\tauto\n")
+  assert.equal(Model.isBandRestoreFailure(restoreFailed), true)
+  assert.match(Model.bandFailureMessage(restoreFailed, "5"), /couldn't restore the previous band/i)
+
+  const unverified = Model.parseBandSetResult("status\tfailed\nrollback\tunverified\nrequested\t6\n")
+  assert.equal(Model.isBandRestoreFailure(unverified), true)
+  assert.match(Model.bandFailureMessage(unverified, "6"), /couldn't restore the previous band/i)
+
+  // Missing/empty output (e.g. crash/timeout) must fail safe and warn the user.
+  const empty = Model.parseBandSetResult("")
+  assert.equal(Model.isBandRestoreFailure(empty), true)
+  assert.match(Model.bandFailureMessage(empty, "5"), /couldn't restore the previous band/i)
+
+  const reverted = Model.parseBandSetResult("status\tfailed\nrollback\trestored\nreconnect\tok\nrequested\t5\n")
+  assert.equal(Model.isBandRestoreFailure(reverted), false)
+  assert.match(Model.bandFailureMessage(reverted, "5"), /reverted to previous band/i)
+
+  const reconnectFailed = Model.parseBandSetResult("status\tfailed\nrollback\trestored\nreconnect\tfailed\nrequested\t5\n")
+  assert.equal(Model.isBandRestoreFailure(reconnectFailed), false)
+  assert.match(Model.bandFailureMessage(reconnectFailed, "5"), /reconnecting failed/i)
+
+  const reconnectSkipped = Model.parseBandSetResult("status\tfailed\nrollback\trestored\nreconnect\tskipped_query_failed\nrequested\t5\n")
+  assert.equal(Model.isBandRestoreFailure(reconnectSkipped), false)
+  assert.match(Model.bandFailureMessage(reconnectSkipped, "5"), /reconnect manually/i)
+
+  for (const rc of ["skipped_device_busy", "skipped_device_unavailable"]) {
+    const skipped = Model.parseBandSetResult(`status\tfailed\nrollback\trestored\nreconnect\t${rc}\nrequested\t5\n`)
+    assert.equal(Model.isBandRestoreFailure(skipped), false)
+    assert.match(Model.bandFailureMessage(skipped, "5"), /reconnect manually/i)
+  }
+
+  const concurrent = Model.parseBandSetResult("status\tfailed\nrollback\tconcurrent_change\nrequested\t5\n")
+  assert.equal(Model.isBandRestoreFailure(concurrent), false)
+  assert.match(Model.bandFailureMessage(concurrent, "5"), /modified elsewhere/i)
+
+  const unchanged = Model.parseBandSetResult("status\tfailed\nrollback\tunchanged\nrequested\t2.4\n")
+  assert.equal(Model.isBandRestoreFailure(unchanged), false)
+  assert.equal(Model.bandFailureMessage(unchanged, "2.4"), "Couldn't switch to 2.4ghz")
+})

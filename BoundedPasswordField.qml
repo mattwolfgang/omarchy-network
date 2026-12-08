@@ -159,23 +159,25 @@ FocusScope {
   }
 
   // Keeps the field single-line and within maximumLength across typing, IME
-  // commits, and programmatic edits.
+  // commits, and programmatic edits in a single bounded pass.
   property bool fixingText: false
-  readonly property var disallowedChars: new RegExp("[\\x00-\\x1f\\x7f\\u2028\\u2029]")
+  readonly property var disallowedChars: new RegExp("[\\x00-\\x1f\\x7f\\u2028\\u2029]+", "g")
   function fixText() {
     if (fixingText) return
-    fixingText = true
-    var at
-    while ((at = edit.text.search(disallowedChars)) >= 0) {
-      edit.remove(at, at + 1)
-    }
-    var excess = edit.length - maximumLength
-    if (excess > 0) {
-      var end = edit.cursorPosition
+    var raw = edit.text
+    var cleaned = raw.replace(disallowedChars, "")
+    if (cleaned.length > maximumLength) {
+      var excess = cleaned.length - maximumLength
+      var end = Math.min(edit.cursorPosition, cleaned.length)
       var start = Math.max(0, end - excess)
-      edit.remove(start, end)
-      if (edit.length > maximumLength) edit.remove(maximumLength, edit.length)
+      cleaned = cleaned.slice(0, start) + cleaned.slice(end)
+      if (cleaned.length > maximumLength) cleaned = cleaned.slice(0, maximumLength)
     }
+    if (cleaned === raw) return
+    fixingText = true
+    var pos = Math.min(edit.cursorPosition, cleaned.length)
+    edit.text = cleaned
+    edit.cursorPosition = pos
     fixingText = false
   }
 
@@ -242,7 +244,7 @@ FocusScope {
       anchors.verticalCenter: parent.verticalCenter
       visible: root.masked && (edit.length > 0 || edit.preeditText.length > 0)
       textFormat: Text.PlainText
-      text: "\u2022".repeat(edit.length + edit.preeditText.length)
+      text: "\u2022".repeat(Math.min(root.maximumLength, edit.length + edit.preeditText.length))
       color: root.foreground
       font: edit.font
     }
@@ -255,7 +257,7 @@ FocusScope {
       width: Math.max(viewport.width, implicitWidth)
       wrapMode: TextEdit.NoWrap
       textFormat: TextEdit.PlainText
-      inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+      inputMethodHints: (root.masked ? Qt.ImhHiddenText : 0) | Qt.ImhSensitiveData | Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
       // Disable mouse selection while masked so Qt never writes plaintext to PRIMARY.
       selectByMouse: !root.masked
       persistentSelection: false

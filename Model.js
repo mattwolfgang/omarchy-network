@@ -88,7 +88,7 @@ function mobileIconFor(strength, usable) {
 function sanitizeText(value, maxLen) {
   var cap = typeof maxLen === "number" && maxLen > 0 ? maxLen : 256
   return String(value === undefined || value === null ? "" : value)
-    .replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, "")
     .trim()
     .slice(0, cap)
 }
@@ -276,8 +276,54 @@ function parseBandStatus(raw) {
   return {
     band: next.band || "",
     selected: next.selected || "auto",
-    available: available
+    available: available,
+    iface: next.iface || "",
+    profileUuid: next.profile_uuid || ""
   }
+}
+
+function parseBandSetResult(raw) {
+  var kv = parseKeyValue(raw)
+  return {
+    status: kv.status || "",
+    rollback: kv.rollback || "",
+    reconnect: kv.reconnect || "",
+    requested: kv.requested || "",
+    previous: kv.previous || ""
+  }
+}
+
+function isBandRestoreFailure(result) {
+  var rb = (result && result.rollback) || ""
+  return rb !== "restored" && rb !== "unchanged" && rb !== "not_needed" && rb !== "concurrent_change"
+}
+
+function bandFailureMessage(result, requested, tr, fmt) {
+  var t = typeof tr === "function" ? tr : function(key, english) { return english }
+  var res = result || {}
+  var target = res.requested || requested || ""
+  var label = bandLabel(target, tr, fmt) || target || t("network.bandAuto", "Auto")
+  var rb = res.rollback || ""
+  var rc = res.reconnect || ""
+
+  if (rb === "unchanged" || rb === "not_needed") {
+    return t("network.bandChangeFailed", "Couldn't switch to %1").replace("%1", label)
+  }
+  if (rb === "concurrent_change") {
+    return t("network.bandChangedConcurrently", "Band change interrupted; profile was modified elsewhere")
+  }
+  if (rb === "restored") {
+    if (rc === "failed") {
+      return t("network.bandRestoredReconnectFailed", "Couldn't switch to %1; restored previous band, but reconnecting failed").replace("%1", label)
+    }
+    if (rc === "skipped_query_failed" || rc === "skipped_device_busy" || rc === "skipped_device_unavailable") {
+      return t("network.bandRestoredReconnectSkipped", "Couldn't switch to %1; restored previous band (reconnect manually if disconnected)").replace("%1", label)
+    }
+    return t("network.bandReverted", "Couldn't switch to %1; reverted to previous band").replace("%1", label)
+  }
+  // restore_failed, unverified, or missing status (e.g. abrupt kill/timeout):
+  // fail safe and warn the user that the profile may still be modified.
+  return t("network.bandRestoreFailed", "Couldn't switch to %1 and couldn't restore the previous band. Check the Wi-Fi profile.").replace("%1", label)
 }
 
 function decodeIwSsid(value) {
@@ -675,6 +721,9 @@ if (typeof module !== "undefined") {
     bandSectionTitle: bandSectionTitle,
     bandTooltip: bandTooltip,
     parseBandStatus: parseBandStatus,
+    parseBandSetResult: parseBandSetResult,
+    isBandRestoreFailure: isBandRestoreFailure,
+    bandFailureMessage: bandFailureMessage,
     decodeIwSsid: decodeIwSsid,
     parseKeyValue: parseKeyValue,
     throughputState: throughputState,

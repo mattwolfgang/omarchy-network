@@ -88,7 +88,14 @@ Panel {
   property bool wifiStationAvailable: false
   property bool wifiCliAvailable: false
   property bool wifiCliProbed: false
-  readonly property bool pingProbesEnabled: !!setting("enablePingProbes", false)
+  readonly property bool pingProbesEnabled: setting("enablePingProbes", false) === true
+  property int detailsGeneration: 0
+  onPingProbesEnabledChanged: {
+    if (!pingProbesEnabled) {
+      detailsGeneration++
+      if (detailsProc.running) detailsProc.running = false
+    }
+  }
   property string dnsProvider: ""
   property string pendingDnsProvider: ""
   property int dnsGeneration: 0
@@ -100,7 +107,12 @@ Panel {
   property string bandCurrent: ""
   property string bandSelected: "auto"
   property var bandAvailable: []
+  property string bandIface: ""
+  property string bandProfileUuid: ""
   property string pendingBand: ""
+  property int bandGeneration: 0
+  property string bandError: ""
+  property bool bandErrorSticky: false
 
   // Mobile broadband modem, from `scripts/network_helper.py mobile-probe` (nmcli + mmcli).
   // Quickshell.Networking has no modem device type, so this is event-driven via ModemManager D-Bus.
@@ -461,6 +473,9 @@ Panel {
       routerPingLatency = -1
       internetPingLatency = -1
       internetPingPacketLoss = 0
+      detailsGeneration++
+      if (detailsProc.running) detailsProc.running = false
+      if (!bandErrorSticky) bandError = ""
       // Quickshell's WifiDevice.scannerEnabled write is synchronous on D-Bus
       // (~80-100ms), so wait for KeyboardPanel's close fade to finish
       // (panel.onVisibleChanged) before releasing it; release now only if the
@@ -759,6 +774,7 @@ Panel {
 
   function refreshDetails() {
     if (!opened || detailsProc.running) return
+    detailsProc.requestGen = detailsGeneration
     detailsProc.output = ""
     detailsProc.streamDone = false
     detailsProc.exitCodeValue = -1
@@ -782,6 +798,7 @@ Panel {
 
   function refreshBand() {
     if (bandProc.running) return
+    bandProc.requestGen = bandGeneration
     bandProc.output = ""
     bandProc.streamDone = false
     bandProc.exitCodeValue = -1
@@ -791,6 +808,7 @@ Panel {
   }
 
   function refresh(scanWifi) {
+    if (!wifiCliProbed && !capabilitiesProc.running) probeCapabilities()
     if (opened && mobileEventsQuickExits >= 5) mobileEventsQuickExits = 0
     refreshMobile()
     if (scanWifi === undefined) scanWifi = false
@@ -949,11 +967,11 @@ Panel {
     return Model.wifiIconFor(strength)
   }
 
-  // The provider on the first line, the region on the second.
+  // Keyed `provider` and optional `region` lines from `dns-read`.
   function updateDns(raw) {
-    var lines = String(raw || "").trim().split("\n")
-    dnsProvider = lines[0].trim() || "DHCP"
-    region = (lines[1] || "").trim() || "global"
+    var parsed = Model.parseKeyValue(raw)
+    if (parsed.provider) dnsProvider = parsed.provider
+    if (parsed.region) region = parsed.region
   }
 
   function updateBand(raw) {
@@ -967,6 +985,8 @@ Panel {
     bandCurrent = status.band
     bandSelected = status.selected
     bandAvailable = status.available
+    bandIface = status.iface
+    bandProfileUuid = status.profileUuid
   }
 
   // Pinning a band reassociates, but the panel deliberately stays open: the
@@ -975,8 +995,18 @@ Panel {
   function setBand(band) {
     if (!band || busy) return
 
+    root.bandGeneration++
+    root.detailsGeneration++
+    root.bandError = ""
+    root.bandErrorSticky = false
+    if (bandProc.running) bandProc.running = false
+    if (detailsProc.running) detailsProc.running = false
     root.pendingBand = band
-    actionProc.payload = JSON.stringify({ band: String(band) })
+    actionProc.resetCollectors()
+    var req = { band: String(band) }
+    if (bandIface) req.iface = String(bandIface)
+    if (bandProfileUuid) req.profileUuid = String(bandProfileUuid)
+    actionProc.payload = JSON.stringify(req)
     actionProc.command = ["python3", "-I", root.helperScript, "band-set"]
     actionProc.running = true
     actionProcWatchdog.restart()
@@ -1013,6 +1043,7 @@ Panel {
     root.dnsGeneration++
     root.dnsReconcileFailed = false
     root.pendingDnsProvider = provider
+    actionProc.resetCollectors()
     actionProc.payload = JSON.stringify({ provider: String(provider) })
     actionProc.command = ["python3", "-I", root.helperScript, "dns-set"]
     actionProc.running = true
@@ -1275,6 +1306,16 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  function probeCapabilities() {
+    if (capabilitiesProc.running) return
+    capabilitiesProc.output = ""
+    capabilitiesProc.streamDone = false
+    capabilitiesProc.exitCodeValue = -1
+    capabilitiesProc.command = ["python3", "-I", root.helperScript, "capabilities"]
+    capabilitiesProc.running = true
+    capabilitiesWatchdog.restart()
+  }
+
   Process {
     id: capabilitiesProc
     property string output: ""
@@ -1287,10 +1328,10 @@ Panel {
       streamDone = false
       exitCodeValue = -1
       capabilitiesWatchdog.stop()
-      root.wifiCliProbed = true
       if (code === 0) {
         var parsed = Model.parseKeyValue(raw)
         root.wifiCliAvailable = parsed.wifi_cli === "1"
+        root.wifiCliProbed = true
       }
     }
     stdout: StdioCollector {
@@ -1314,12 +1355,7 @@ Panel {
   }
 
   Component.onCompleted: {
-    capabilitiesProc.output = ""
-    capabilitiesProc.streamDone = false
-    capabilitiesProc.exitCodeValue = -1
-    capabilitiesProc.command = ["python3", "-I", root.helperScript, "capabilities"]
-    capabilitiesProc.running = true
-    capabilitiesWatchdog.restart()
+    probeCapabilities()
     refresh()
   }
 
@@ -1601,6 +1637,7 @@ Panel {
   // Pulls everything we want about the active route's interface in one shot.
   Process {
     id: detailsProc
+    property int requestGen: 0
     property string output: ""
     property bool streamDone: false
     property int exitCodeValue: -1
@@ -1608,9 +1645,11 @@ Panel {
       if (!streamDone || exitCodeValue < 0) return
       var code = exitCodeValue
       var raw = output
+      var gen = requestGen
       streamDone = false
       exitCodeValue = -1
       detailsWatchdog.stop()
+      if (gen !== root.detailsGeneration) return
       // Fail-safe: preserve last known details on transient helper failure.
       if (code === 0) root.updateDetails(raw)
     }
@@ -1765,6 +1804,7 @@ Panel {
 
   Process {
     id: bandProc
+    property int requestGen: 0
     property string output: ""
     property bool streamDone: false
     property int exitCodeValue: -1
@@ -1772,9 +1812,11 @@ Panel {
       if (!streamDone || exitCodeValue < 0) return
       var code = exitCodeValue
       var raw = output
+      var gen = requestGen
       streamDone = false
       exitCodeValue = -1
       bandWatchdog.stop()
+      if (gen !== root.bandGeneration) return
       if (code === 0) root.updateBand(raw)
     }
     stdout: StdioCollector {
@@ -1811,17 +1853,25 @@ Panel {
   Process {
     id: actionProc
     property string payload: ""
+    property string stdoutText: ""
+    property bool stdoutDone: false
+    property int exitCodeValue: -1
     stdinEnabled: true
-    stdout: StdioCollector { id: actionStdout; waitForEnd: true }
-    stderr: StdioCollector { id: actionStderr; waitForEnd: true }
-    onStarted: {
-      if (payload !== "") write(payload + "\n")
-      payload = ""
+
+    function resetCollectors() {
+      stdoutText = ""
+      stdoutDone = false
+      exitCodeValue = -1
     }
-    onExited: function(exitCode, exitStatus) {
-      payload = ""
+
+    function settle() {
+      if (!stdoutDone || exitCodeValue < 0) return
+      var code = exitCodeValue
+      var out = stdoutText
+      stdoutDone = false
+      exitCodeValue = -1
       actionProcWatchdog.stop()
-      var ok = exitStatus === 0 && exitCode === 0
+      var ok = code === 0
       if (root.pendingDnsProvider !== "") {
         if (ok) root.dnsProvider = root.pendingDnsProvider
         root.pendingDnsProvider = ""
@@ -1830,27 +1880,68 @@ Panel {
         root.refreshDns()
       }
       if (root.pendingBand !== "") {
+        var requested = root.pendingBand
         // A refused or reverted pin leaves bandSelected alone, so the pills
-        // keep showing what is actually in force rather than what was asked.
-        if (ok) root.bandSelected = root.pendingBand
+        // keep showing what is actually in force rather than what was asked;
+        // any failure (especially a failed or unverified rollback) is surfaced
+        // explicitly to the user.
+        if (ok) {
+          root.bandSelected = requested
+          root.bandError = ""
+          root.bandErrorSticky = false
+        } else {
+          var parsed = Model.parseBandSetResult(out)
+          root.bandError = Model.bandFailureMessage(parsed, requested, root.tr, Commons.I18n.formatNumber)
+          root.bandErrorSticky = Model.isBandRestoreFailure(parsed)
+        }
         root.pendingBand = ""
+        root.bandGeneration++
+        if (bandProc.running) bandProc.running = false
         // The panel stayed open through the reconnect, so pull fresh state now
         // instead of leaving stale readings until the next poll tick.
         root.refresh()
       }
     }
+
+    stdout: StdioCollector {
+      id: actionStdout
+      waitForEnd: true
+      onStreamFinished: {
+        actionProc.stdoutText = text
+        actionProc.stdoutDone = true
+        actionProc.settle()
+      }
+    }
+    stderr: StdioCollector { id: actionStderr; waitForEnd: true }
+    onStarted: {
+      if (payload !== "") write(payload + "\n")
+      payload = ""
+    }
+    onExited: function(exitCode, exitStatus) {
+      payload = ""
+      exitCodeValue = exitStatus === 0 ? Math.max(0, exitCode) : 255
+      settle()
+    }
   }
 
   Timer {
     id: actionProcWatchdog
-    interval: 65000
+    interval: 70000
     onTriggered: {
       if (!actionProc.running) return
       var hadDns = root.pendingDnsProvider !== ""
-      actionProc.payload = ""
-      actionProc.running = false
+      var timedOutBand = root.pendingBand
       root.pendingDnsProvider = ""
       root.pendingBand = ""
+      actionProc.payload = ""
+      actionProc.resetCollectors()
+      actionProc.running = false
+      if (timedOutBand !== "") {
+        root.bandError = Model.bandFailureMessage({ rollback: "unverified", requested: timedOutBand }, timedOutBand, root.tr, Commons.I18n.formatNumber)
+        root.bandErrorSticky = true
+        root.bandGeneration++
+        if (bandProc.running) bandProc.running = false
+      }
       if (hadDns) {
         root.dnsGeneration++
         if (dnsProc.running) dnsProc.running = false
@@ -2331,14 +2422,16 @@ Panel {
       }
 
       // Wi-Fi band selection. Only on Wi-Fi, and only when the network answers
-      // on more than one band -- a single-band AP has nothing to toggle.
+      // on more than one band -- a single-band AP has nothing to toggle. Keep
+      // the section mounted while a band error/warning is active so a failed
+      // rollback or disconnect never hides the warning from the user.
       PanelSeparator {
-        visible: root.canSelectBand
+        visible: root.canSelectBand || root.bandError !== ""
         foreground: root.bar.foreground
       }
 
       Column {
-        visible: root.canSelectBand
+        visible: root.canSelectBand || root.bandError !== ""
         width: parent.width
         spacing: Style.space(10)
 
@@ -2346,6 +2439,7 @@ Panel {
         // qualifies the whole row, and at header scale it reads as a modifier
         // instead of competing with the band choices for attention.
         Item {
+          visible: root.canSelectBand
           width: parent.width
           implicitHeight: Math.max(bandHeader.implicitHeight, bandAutoRow.implicitHeight)
 
@@ -2455,6 +2549,27 @@ Panel {
                   width: parent.width
                 }
               }
+            }
+          }
+        }
+
+        Text {
+          id: bandErrorText
+          textFormat: Text.PlainText
+          visible: root.bandError !== ""
+          width: parent.width
+          text: root.bandError
+          color: root.bar.urgent
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              root.bandError = ""
+              root.bandErrorSticky = false
             }
           }
         }
